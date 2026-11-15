@@ -31974,6 +31974,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   String _status = 'all';
   String? _class;
   final Map<String, String> _classStatus = {}; // class label -> status
+  final Map<String, (int, int)> _classCount = {}; // class -> (entered, students)
 
   String _cls(StudentInfo s) => widget.sectionLabels[s.id] ?? '';
 
@@ -31994,25 +31995,32 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   ];
 
   /// How far each class is filled, from the marks that were saved when the
-  /// screen opened: Filled = every box that needs a mark has one (or is
-  /// Absent / Cheated), Not filled = no mark at all, otherwise Partially.
+  /// screen opened. Same idea as "Entered / Not entered" in the results list,
+  /// counted by student: a student is entered when he/she has at least one
+  /// mark (or nothing can be typed: only Absent / Cheated / New boxes).
+  /// Filled = every student of the class is entered, Not filled = no student
+  /// is, otherwise Partially filled.
   void _computeStatus() {
-    final need = <String, int>{}, done = <String, int>{}, real = <String, int>{};
+    final total = <String, int>{}, done = <String, int>{};
     for (final s in widget.students) {
       final c = _cls(s);
+      var real = 0, other = 0;
       for (final sub in _subjects) {
-        if (!_can(s.id, sub)) continue;
         final t = _orig['${s.id}|$sub'] ?? '';
-        if (isNewText(t)) continue;
-        need[c] = (need[c] ?? 0) + 1;
-        final isReal = double.tryParse(t) != null || t == kCheatText;
-        if (isReal) real[c] = (real[c] ?? 0) + 1;
-        if (isReal || _isAbsentText(t)) done[c] = (done[c] ?? 0) + 1;
+        if (double.tryParse(t) != null) {
+          real++;
+        } else if (t == kCheatText || isNewText(t) || _isAbsentText(t)) {
+          other++;
+        }
       }
+      final entered = real > 0 || other == _subjects.length;
+      total[c] = (total[c] ?? 0) + 1;
+      if (entered) done[c] = (done[c] ?? 0) + 1;
     }
     for (final c in _classes) {
-      final n = need[c] ?? 0, dn = done[c] ?? 0, r = real[c] ?? 0;
-      _classStatus[c] = (n == 0 || dn == n) ? 'filled' : (r == 0 ? 'none' : 'partial');
+      final n = total[c] ?? 0, dn = done[c] ?? 0;
+      _classCount[c] = (dn, n);
+      _classStatus[c] = dn == n ? 'filled' : (dn == 0 ? 'none' : 'partial');
     }
   }
 
@@ -32062,7 +32070,8 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
           for (final c in visible)
             ChoiceChip(
               avatar: Icon(Icons.circle, size: 10, color: col(_classStatus[c] ?? 'none')),
-              label: Text(c.isEmpty ? 'No class' : c),
+              label: Text(
+                  '${c.isEmpty ? 'No class' : c}  ${_classCount[c]?.$1 ?? 0}/${_classCount[c]?.$2 ?? 0}'),
               selected: _class == c,
               onSelected: (_) => setState(() => _class = _class == c ? null : c),
             ),
