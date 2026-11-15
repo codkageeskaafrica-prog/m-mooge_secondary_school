@@ -31976,7 +31976,10 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   final Map<String, String> _classStatus = {}; // class label -> status
   final Map<String, (int, int)> _classCount = {}; // class -> (entered, students)
 
-  String _cls(StudentInfo s) => widget.sectionLabels[s.id] ?? '';
+  /// The class of a student: a divided class's sections ("1A-A", "1A-B") all
+  /// belong to the class "1A".
+  String _cls(StudentInfo s) =>
+      (widget.sectionLabels[s.id] ?? '').split('-').first.trim();
 
   List<String> get _classes {
     final seen = <String>[];
