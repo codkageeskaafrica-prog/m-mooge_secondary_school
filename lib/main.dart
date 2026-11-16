@@ -31970,11 +31970,11 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   bool _loading = true, _saving = false;
   String? _error;
 
-  // filters: fill status of a class (all | filled | partial | none) and class
-  String _status = 'all';
-  String? _class;
-  final Map<String, String> _classStatus = {}; // class label -> status
-  final Map<String, (int, int)> _classCount = {}; // class -> (entered, students)
+  // filters: the class (null = all classes) and how far each student is
+  // entered (null = all students; entered | partial | none)
+  final Set<String> _sel = {}; // ticked classes (empty = all classes)
+  String? _stuFilter;
+  final Map<String, String> _stuState = {}; // student id -> entered|partial|none
 
   /// The class of a student: a divided class's sections ("1A-A", "1A-B") all
   /// belong to the class "1A".
@@ -31990,54 +31990,56 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
     return seen;
   }
 
-  bool _statusOk(String cls) => _status == 'all' || _classStatus[cls] == _status;
-
-  List<StudentInfo> get _shown => [
+  List<StudentInfo> get _inScope => [
     for (final s in widget.students)
-      if ((_class == null || _cls(s) == _class) && _statusOk(_cls(s))) s
+      if (_sel.isEmpty || _sel.contains(_cls(s))) s
   ];
 
-  /// How far each class is filled, from the marks that were saved when the
-  /// screen opened. Same idea as "Entered / Not entered" in the results list,
-  /// counted by student: a student is entered when he/she has at least one
-  /// mark (or nothing can be typed: only Absent / Cheated / New boxes).
-  /// Filled = every student of the class is entered, Not filled = no student
-  /// is, otherwise Partially filled.
+  List<StudentInfo> get _shown => [
+    for (final s in _inScope)
+      if (_stuFilter == null || _stuState[s.id] == _stuFilter) s
+  ];
+
+  /// How far each student is entered, from the marks that were saved when the
+  /// screen opened: Entered = every box has a mark (or Absent / Cheated / New),
+  /// Partially entered = some marks but some boxes empty, Not entered = no
+  /// mark at all.
   void _computeStatus() {
-    final total = <String, int>{}, done = <String, int>{};
     for (final s in widget.students) {
-      final c = _cls(s);
-      var real = 0, other = 0;
+      var real = 0, blank = 0;
       for (final sub in _subjects) {
         final t = _orig['${s.id}|$sub'] ?? '';
         if (double.tryParse(t) != null) {
           real++;
-        } else if (t == kCheatText || isNewText(t) || _isAbsentText(t)) {
-          other++;
+        } else if (t.isEmpty) {
+          blank++;
         }
       }
-      final entered = real > 0 || other == _subjects.length;
-      total[c] = (total[c] ?? 0) + 1;
-      if (entered) done[c] = (done[c] ?? 0) + 1;
-    }
-    for (final c in _classes) {
-      final n = total[c] ?? 0, dn = done[c] ?? 0;
-      _classCount[c] = (dn, n);
-      _classStatus[c] = dn == n ? 'filled' : (dn == 0 ? 'none' : 'partial');
+      _stuState[s.id] = blank == 0 ? 'entered' : (real > 0 ? 'partial' : 'none');
     }
   }
 
   Widget _filterBar() {
     final classes = _classes;
-    int count(String st) => st == 'all'
-        ? classes.length
-        : classes.where((c) => _classStatus[c] == st).length;
-    Color col(String st) => st == 'filled'
-        ? const Color(0xFF2E7D32)
-        : st == 'partial'
-        ? const Color(0xFFEF6C00)
-        : const Color(0xFFC62828);
-    final visible = [for (final c in classes) if (_statusOk(c)) c];
+    // colour of a class: green = every student entered, red = nobody, else orange
+    Color col(String c) {
+      final st = [
+        for (final s in widget.students)
+          if (_cls(s) == c) _stuState[s.id] ?? 'none'
+      ];
+      if (st.every((x) => x == 'entered')) return const Color(0xFF2E7D32);
+      if (st.every((x) => x == 'none')) return const Color(0xFFC62828);
+      return const Color(0xFFEF6C00);
+    }
+
+    final scope = _inScope;
+    int count(String st) => scope.where((s) => _stuState[s.id] == st).length;
+    final stats = <(String?, String, int)>[
+      (null, 'All', scope.length),
+      ('entered', 'Entered', count('entered')),
+      ('partial', 'Partially entered', count('partial')),
+      ('none', 'Not entered', count('none')),
+    ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -32047,44 +32049,48 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             const Text('Classes:', style: TextStyle(fontWeight: FontWeight.w700)),
-            for (final f in const [
-              ('all', 'All'),
-              ('filled', 'Filled'),
-              ('partial', 'Partially filled'),
-              ('none', 'Not filled'),
-            ])
-              ChoiceChip(
-                label: Text('${f.$2} ${count(f.$1)}'),
-                selected: _status == f.$1,
-                onSelected: (_) => setState(() {
-                  _status = f.$1;
-                  if (_class != null && !_statusOk(_class!)) _class = null;
+            FilterChip(
+              showCheckmark: true,
+              label: Text('All classes ${classes.length}'),
+              selected: _sel.isEmpty,
+              onSelected: (_) => setState(() => _sel.clear()),
+            ),
+            for (final c in classes)
+              FilterChip(
+                showCheckmark: true,
+                label: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.circle, size: 10, color: col(c)),
+                  const SizedBox(width: 6),
+                  Text(c.isEmpty ? 'No class' : c),
+                ]),
+                selected: _sel.contains(c),
+                onSelected: (on) => setState(() {
+                  on ? _sel.add(c) : _sel.remove(c);
                 }),
               ),
           ],
         ),
-        const SizedBox(height: 6),
-        Wrap(spacing: 8, runSpacing: 4, children: [
-          ChoiceChip(
-            label: const Text('All classes'),
-            selected: _class == null,
-            onSelected: (_) => setState(() => _class = null),
-          ),
-          for (final c in visible)
-            ChoiceChip(
-              avatar: Icon(Icons.circle, size: 10, color: col(_classStatus[c] ?? 'none')),
-              label: Text(
-                  '${c.isEmpty ? 'No class' : c}  ${_classCount[c]?.$1 ?? 0}/${_classCount[c]?.$2 ?? 0}'),
-              selected: _class == c,
-              onSelected: (_) => setState(() => _class = _class == c ? null : c),
-            ),
-        ]),
-        if (visible.isEmpty)
-          const Padding(
-            padding: EdgeInsets.only(top: 6),
-            child: Text('No class matches this filter.',
-                style: TextStyle(fontSize: 12.5, color: Colors.black54)),
-          ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+                _sel.isEmpty
+                    ? 'All classes:'
+                    : _sel.length == 1
+                    ? '${_sel.first.isEmpty ? 'No class' : _sel.first}:'
+                    : '${_sel.length} classes:',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            for (final f in stats)
+              ChoiceChip(
+                label: Text('${f.$2} ${f.$3}'),
+                selected: _stuFilter == f.$1,
+                onSelected: (_) => setState(() => _stuFilter = f.$1),
+              ),
+          ],
+        ),
       ]),
     );
   }
