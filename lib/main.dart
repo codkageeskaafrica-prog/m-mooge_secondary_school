@@ -11191,6 +11191,10 @@ class AppSettings {
   /// The signatures at the bottom of the report card (Settings > Results).
   final List<ReportSigner> reportSigners;
 
+  /// Hides "Don't have an account? Sign up" on the sign-in page (the value the
+  /// sign-in page reads is mirrored in public/login, see _setHideSignUp).
+  final bool hideSignUp;
+
   /// Finance: the text written before every amount (e.g. "USD").
   final String currency;
 
@@ -11232,6 +11236,7 @@ class AppSettings {
     this.subjectDates = const {},
     this.resultDays = 7,
     this.reportSigners = kDefaultSigners,
+    this.hideSignUp = false,
     this.currency = 'USD',
     this.monthlyFees = const {},
     this.paymentMethods = const ['Cash', 'Mobile money', 'Bank'],
@@ -11446,6 +11451,7 @@ class AppSettings {
       resultDays: m['resultDays'] is num
           ? (m['resultDays'] as num).toInt().clamp(0, 365)
           : d.resultDays,
+      hideSignUp: m['hideSignUp'] is bool ? m['hideSignUp'] as bool : d.hideSignUp,
       reportSigners: m['reportSigners'] is List
           ? [
         for (final e in (m['reportSigners'] as List))
@@ -12432,6 +12438,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await _save(
         {'rateGood': good, 'rateWarn': warn}, 'Attendance colours saved');
   }
+
+  /// Hides / shows the Sign up option. The sign-in page is shown before
+  /// anybody is signed in, so the value is also written to public/login,
+  /// which the Firestore rules must allow everyone to read.
+  Future<void> _setHideSignUp(bool hide) async {
+    final ok = await _save({'hideSignUp': hide},
+        hide ? 'Sign up is hidden on the sign-in page' : 'Sign up is shown on the sign-in page');
+    if (!ok) return;
+    try {
+      await FirebaseFirestore.instance
+          .collection('public')
+          .doc('login')
+          .set({'hideSignUp': hide}, SetOptions(merge: true));
+    } catch (e) {
+      _toast('Saved, but the sign-in page could not be updated ($e). '
+          'Allow reading and writing public/login in the Firestore rules.');
+    }
+  }
+
+  Widget _signUpCard(AppSettings s) => _card('Sign up', Icons.person_add_alt_1, [
+    SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Hide "Sign up" on the sign-in page'),
+      subtitle: const Text(
+          'When on, the "Don\'t have an account? Sign up" option is not shown, '
+              'so nobody can start creating an account from the sign-in page. '
+              'People who already have an account sign in as usual.',
+          style: _hint),
+      value: s.hideSignUp,
+      onChanged: _busy ? null : _setHideSignUp,
+    ),
+  ]);
 
   Future<void> _saveSigners() async {
     await _save({
@@ -13660,6 +13698,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return <(String, List<Widget>)>[
         ('Users', <Widget>[const _PermissionsCard(part: 1)]),
         ('Default access', <Widget>[const _PermissionsCard(part: 2)]),
+        ('Sign up', <Widget>[_signUpCard(s)]),
       ];
     }
     if (id == 6) {
@@ -33249,9 +33288,36 @@ class _LoginScreenState extends State<LoginScreen> {
   final _forms = <String>{}; // teacher: forms taught
   String? _studentForm; // student: own form (optional)
   String? _error;
+  bool _hideSignUp = false; // set by the administrator (Settings > Users)
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _loginSub;
+
+  @override
+  void initState() {
+    super.initState();
+    // public/login is readable before signing in; if it cannot be read the
+    // Sign up option simply stays visible.
+    try {
+      _loginSub = FirebaseFirestore.instance
+          .collection('public')
+          .doc('login')
+          .snapshots()
+          .listen((d) {
+        final hide = d.data()?['hideSignUp'] == true;
+        if (!mounted) return;
+        setState(() {
+          _hideSignUp = hide;
+          if (hide) {
+            _signUp = false;
+            _step = 0;
+          }
+        });
+      }, onError: (_) {});
+    } catch (_) {}
+  }
 
   @override
   void dispose() {
+    _loginSub?.cancel();
     _email.dispose();
     _password.dispose();
     _name.dispose();
@@ -33848,7 +33914,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           : (_step == 0 ? 'Next' : 'Create account')),
                     ),
                   ),
-                  if (!profileStep)
+                  if (!profileStep && !_hideSignUp)
                     TextButton(
                       onPressed: _busy
                           ? null
