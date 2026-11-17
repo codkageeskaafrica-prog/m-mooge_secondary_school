@@ -32034,6 +32034,15 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
 
     final scope = _inScope;
     int count(String st) => scope.where((s) => _stuState[s.id] == st).length;
+    // empty marks (live): boxes without any mark in the shown classes
+    var emptyMarks = 0;
+    for (final s in scope) {
+      final row = _c[s.id];
+      if (row == null) continue;
+      for (final sub in _subjects) {
+        if ((row[sub]?.text ?? '').trim().isEmpty) emptyMarks++;
+      }
+    }
     final stats = <(String?, String, int)>[
       (null, 'All', scope.length),
       ('entered', 'Entered', count('entered')),
@@ -32089,6 +32098,23 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 selected: _stuFilter == f.$1,
                 onSelected: (_) => setState(() => _stuFilter = f.$1),
               ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFDECEA),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: const Color(0xFFC62828)),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.edit_off, size: 14, color: Color(0xFFC62828)),
+                const SizedBox(width: 4),
+                Text('Empty marks $emptyMarks',
+                    style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFC62828))),
+              ]),
+            ),
           ],
         ),
       ]),
@@ -32375,7 +32401,8 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                               onChanged: (_) => setState(() => _error = null),
                               decoration: InputDecoration(
                                 isDense: true,
-                                filled: _isAbsentText(row[sub]!.text),
+                                filled: _isAbsentText(row[sub]!.text) ||
+                                    row[sub]!.text.trim().isEmpty,
                                 fillColor: isNewText(row[sub]!.text)
                                     ? const Color(0xFFE3F2FD)
                                     : const Color(0xFFFDECEA),
@@ -32385,10 +32412,20 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                                     color: isNewText(row[sub]!.text)
                                         ? kNewColor
                                         : (_isBad(row[sub]!.text, s.id) ||
-                                        _isAbsentText(row[sub]!.text))
+                                        _isAbsentText(row[sub]!.text) ||
+                                        row[sub]!.text.trim().isEmpty)
                                         ? Colors.red
                                         : Colors.grey.shade400,
                                     width: _isBad(row[sub]!.text, s.id) ? 2 : 1,
+                                  ),
+                                ),
+                                // boxes that cannot be edited (closed subject)
+                                // are red too when they have no mark
+                                disabledBorder: OutlineInputBorder(
+                                  borderSide: BorderSide(
+                                    color: row[sub]!.text.trim().isEmpty
+                                        ? Colors.red
+                                        : Colors.grey.shade300,
                                   ),
                                 ),
                                 contentPadding: const EdgeInsets.symmetric(
