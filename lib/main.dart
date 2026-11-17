@@ -31976,6 +31976,10 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   String? _stuFilter;
   final Map<String, String> _stuState = {}; // student id -> entered|partial|none
 
+  /// Only "Absent" (not New / Cheated): shown in grey, not red, so it is not
+  /// mixed up with the empty marks.
+  bool _isAbsOnly(String t) => t.trim().toLowerCase() == 'absent';
+
   /// The class of a student: a divided class's sections ("1A-A", "1A-B") all
   /// belong to the class "1A".
   String _cls(StudentInfo s) =>
@@ -32386,7 +32390,11 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                               textAlign: TextAlign.center,
                               style: _isAbsentText(row[sub]!.text)
                                   ? TextStyle(
-                                  color: isNewText(row[sub]!.text) ? kNewColor : kRed,
+                                  color: isNewText(row[sub]!.text)
+                                      ? kNewColor
+                                      : _isAbsOnly(row[sub]!.text)
+                                      ? Colors.grey.shade700
+                                      : kRed,
                                   fontWeight: FontWeight.w700,
                                   fontSize: 13)
                                   : null,
@@ -32405,12 +32413,16 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                                     row[sub]!.text.trim().isEmpty,
                                 fillColor: isNewText(row[sub]!.text)
                                     ? const Color(0xFFE3F2FD)
+                                    : _isAbsOnly(row[sub]!.text)
+                                    ? const Color(0xFFEEEEEE)
                                     : const Color(0xFFFDECEA),
                                 border: const OutlineInputBorder(),
                                 enabledBorder: OutlineInputBorder(
                                   borderSide: BorderSide(
                                     color: isNewText(row[sub]!.text)
                                         ? kNewColor
+                                        : _isAbsOnly(row[sub]!.text)
+                                        ? Colors.grey.shade500
                                         : (_isBad(row[sub]!.text, s.id) ||
                                         _isAbsentText(row[sub]!.text) ||
                                         row[sub]!.text.trim().isEmpty)
