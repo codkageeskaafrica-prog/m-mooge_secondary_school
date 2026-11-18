@@ -31715,6 +31715,232 @@ class _ResultBrowseScreenState extends State<ResultBrowseScreen> {
 
   /// Opens the "Combined report" dialog for what this screen shows
   /// (the whole school by form, one form, or one class).
+  /// Analysis of the marks entered for the picked exam: per class how many
+  /// students are entered / partially entered / not entered / failed, and
+  /// how many boxes are still empty. Tap a number to open those students.
+  Future<void> _openAnalysis() async {
+    final exam = _ResultPrefs.exam;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final sections = await _school.watchSections().first;
+      final students = await _service.watchAllStudents().first;
+      final results = await _service.watchResults(exam).first;
+      if (!mounted) return;
+      final secOf = {for (final x in sections) x.id: x};
+      final inSec = {
+        for (final x in sections)
+          if ((widget.form == null || x.form == widget.form) &&
+              (widget.classKey == null || x.classKey == widget.classKey))
+            x.id
+      };
+      final scopeIds = {
+        for (final st in students)
+          if (inSec.contains(st.sectionId)) st.id
+      };
+      final list = [
+        for (final st in students)
+          if (scopeIds.contains(st.id) && !_isDupCopy(st, _twins, secOf, scopeIds))
+            st
+      ];
+      String clsOf(StudentInfo st) =>
+          (secOf[st.sectionId]?.label ?? '').split('-').first.trim();
+
+      final rule = appSettings.value.failRuleOf(exam);
+      final subs = ExamService.subjects;
+      // state: entered | partial | none; failed; empty boxes
+      (String, bool, int) analyse(StudentInfo st) {
+        final rm = results[st.id];
+        final form = secOf[st.sectionId]?.form ?? '';
+        var real = 0, blank = 0;
+        var sum = 0.0;
+        for (final sub in subs) {
+          if ((rm?.cheated ?? false) || (rm?.cheatedSubs.contains(sub) ?? false)) {
+            continue;
+          }
+          final v = rm?.marks[sub];
+          if (v != null) {
+            real++;
+            sum += v;
+          } else if (studentIsNew(st.createdAt, sub) ||
+              (_absent?[st.id]?.contains(sub) ?? false)) {
+            // not expected to have a mark
+          } else {
+            blank++;
+          }
+        }
+        final state = blank == 0 ? 'entered' : (real > 0 ? 'partial' : 'none');
+        var failed = false;
+        if (real > 0) {
+          final avg = sum / real;
+          if (rule == null) {
+            failed = _gradeOf(avg, max: _gradeMax(exam, form)) == 'F';
+          } else if (rule.total) {
+            failed = blank == 0 && sum < rule.below - 1e-9;
+          } else {
+            failed = avg < rule.below - 1e-9;
+          }
+        }
+        return (state, failed, blank);
+      }
+
+      final order = <String>[];
+      final byCls = <String, List<StudentInfo>>{};
+      for (final st in list) {
+        final c = clsOf(st);
+        if (!byCls.containsKey(c)) order.add(c);
+        (byCls[c] ??= []).add(st);
+      }
+      order.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+      List<int> count(List<StudentInfo> l) {
+        var e = 0, p = 0, n = 0, f = 0, empty = 0;
+        for (final st in l) {
+          final r = analyse(st);
+          if (r.$1 == 'entered') e++;
+          if (r.$1 == 'partial') p++;
+          if (r.$1 == 'none') n++;
+          if (r.$2) f++;
+          empty += r.$3;
+        }
+        return [l.length, e, p, n, f, empty];
+      }
+
+      void open(List<StudentInfo> l, Set<String> classes, String title,
+          String? filter) {
+        _go(ResultBulkScreen(
+          title: title,
+          exam: exam,
+          students: l,
+          sectionLabels: {
+            for (final st in l) st.id: secOf[st.sectionId]?.label ?? ''
+          },
+          studentForms: {
+            for (final st in l) st.id: secOf[st.sectionId]?.form ?? ''
+          },
+          initialFilter: filter,
+          initialClasses: classes,
+        ));
+      }
+
+      const green = Color(0xFF2E7D32),
+          orange = Color(0xFFEF6C00),
+          red = Color(0xFFC62828);
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) {
+          Widget head(String t) => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+              child: Text(t,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      color: Colors.white, fontWeight: FontWeight.bold)));
+          Widget numCell(int n, Color c, VoidCallback onTap, {bool bold = false}) =>
+              InkWell(
+                onTap: n == 0 ? null : onTap,
+                child: Padding(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                  child: Text('$n',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          color: n == 0 ? Colors.grey : c,
+                          fontWeight:
+                          bold || n > 0 ? FontWeight.w700 : FontWeight.normal)),
+                ),
+              );
+          TableRow row(String name, List<StudentInfo> l, Set<String> classes,
+              {bool total = false}) {
+            final c = count(l);
+            void go(String? f) {
+              Navigator.pop(ctx);
+              open(l, classes, name, f);
+            }
+            return TableRow(
+              decoration: BoxDecoration(
+                color: total ? const Color(0xFFE3F2FD) : null,
+                border: const Border(
+                    bottom: BorderSide(color: Color(0xFFE0E0E0))),
+              ),
+              children: [
+                Padding(
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    child: Text(name,
+                        style: TextStyle(
+                            fontWeight:
+                            total ? FontWeight.w800 : FontWeight.w600))),
+                numCell(c[0], Colors.black87, () => go(null), bold: total),
+                numCell(c[1], green, () => go('entered'), bold: total),
+                numCell(c[2], orange, () => go('partial'), bold: total),
+                numCell(c[3], red, () => go('none'), bold: total),
+                numCell(c[4], red, () => go('failed'), bold: total),
+                numCell(c[5], red, () => go(null), bold: total),
+              ],
+            );
+          }
+
+          return AlertDialog(
+            title: Row(children: [
+              const Icon(Icons.insights, color: Color(0xFF00796B)),
+              const SizedBox(width: 8),
+              Expanded(child: Text('Analysis · $exam')),
+            ]),
+            content: SizedBox(
+              width: 720,
+              child: SingleChildScrollView(
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          'Failed = ${rule == null ? 'grade F' : '${rule.total ? 'total' : 'average'} below ${_fmtMark(rule.below)}'}'
+                              '. Tap a number to open those students.',
+                          style: TextStyle(
+                              fontSize: 12.5, color: Colors.grey.shade700)),
+                      const SizedBox(height: 10),
+                      Table(
+                        columnWidths: const {
+                          0: FlexColumnWidth(1.6),
+                        },
+                        defaultColumnWidth: const FlexColumnWidth(1),
+                        children: [
+                          TableRow(
+                            decoration:
+                            const BoxDecoration(color: Color(0xFF00796B)),
+                            children: [
+                              head('Class'),
+                              head('Students'),
+                              head('Entered'),
+                              head('Partial'),
+                              head('Not entered'),
+                              head('Failed'),
+                              head('Empty boxes'),
+                            ],
+                          ),
+                          row(widget.classKey != null
+                              ? _title
+                              : (widget.form != null ? _title : 'School'),
+                              list, const {}, total: true),
+                          for (final c in order)
+                            row(c.isEmpty ? 'No class' : c, byCls[c]!, {c}),
+                        ],
+                      ),
+                    ]),
+              ),
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close')),
+            ],
+          );
+        },
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not load: $e')));
+    }
+  }
+
   void _openCombined() {
     showDialog<void>(
       context: context,
@@ -31979,6 +32205,14 @@ class _ResultBrowseScreenState extends State<ResultBrowseScreen> {
               tooltip: 'Combine several exams in one report',
               color: const Color(0xFF6A1B9A),
               onTap: _openCombined,
+            ),
+          if (!teacherScope.value.scoped)
+            _BarAction(
+              icon: Icons.insights,
+              label: 'Analysis',
+              tooltip: 'Entered, partially entered, not entered and failed',
+              color: const Color(0xFF00796B),
+              onTap: _openAnalysis,
             ),
           if (!teacherScope.value.scoped)
             _ReportMenuButton(
@@ -32550,6 +32784,11 @@ class ResultBulkScreen extends StatefulWidget {
   final List<StudentInfo> students;
   final Map<String, String> sectionLabels; // studentId -> section label
   final Map<String, String> studentForms; // studentId -> form
+
+  /// Opened from the Analysis: start with this filter (entered | partial |
+  /// none | failed) and these classes ticked.
+  final String? initialFilter;
+  final Set<String> initialClasses;
   const ResultBulkScreen({
     super.key,
     required this.title,
@@ -32557,6 +32796,8 @@ class ResultBulkScreen extends StatefulWidget {
     required this.students,
     required this.sectionLabels,
     this.studentForms = const {},
+    this.initialFilter,
+    this.initialClasses = const {},
   });
 
   @override
@@ -32854,6 +33095,13 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
     }
   }
 
+  String _filterName(String f) => switch (f) {
+    'entered' => 'Entered',
+    'partial' => 'Partially entered',
+    'none' => 'Not entered',
+    _ => 'Failed ($_failText)',
+  };
+
   Widget _filterBar() {
     final classes = _classes;
     // colour of a class: green = every student entered, red = nobody, else orange
@@ -32868,7 +33116,6 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
     }
 
     final scope = _inScope;
-    int count(String st) => scope.where((s) => _stuState[s.id] == st).length;
     // empty marks (live): boxes without any mark in the shown classes
     var emptyMarks = 0;
     for (final s in scope) {
@@ -32878,13 +33125,6 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
         if ((row[sub]?.text ?? '').trim().isEmpty) emptyMarks++;
       }
     }
-    final stats = <(String?, String, int)>[
-      (null, 'All', scope.length),
-      ('entered', 'Entered', count('entered')),
-      ('partial', 'Partially entered', count('partial')),
-      ('none', 'Not entered', count('none')),
-      ('failed', 'Failed', scope.where(_isFailed).length),
-    ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -32928,13 +33168,12 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                     ? '${_sel.first.isEmpty ? 'No class' : _sel.first}:'
                     : '${_sel.length} classes:',
                 style: const TextStyle(fontWeight: FontWeight.w700)),
-            for (final f in stats)
-              ChoiceChip(
-                label: Text(f.$1 == 'failed'
-                    ? '${f.$2} ${f.$3} ($_failText)'
-                    : '${f.$2} ${f.$3}'),
-                selected: _stuFilter == f.$1,
-                onSelected: (_) => setState(() => _stuFilter = f.$1),
+            if (_stuFilter != null)
+              InputChip(
+                avatar: const Icon(Icons.filter_alt, size: 16),
+                label: Text('Showing: ${_filterName(_stuFilter!)} '
+                    '${_loading ? '' : _shown.length}'),
+                onDeleted: () => setState(() => _stuFilter = null),
               ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -32967,6 +33206,8 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   void initState() {
     super.initState();
     appSettings.addListener(_onSettings);
+    _stuFilter = widget.initialFilter;
+    _sel.addAll(widget.initialClasses);
     _load();
   }
 
