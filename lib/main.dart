@@ -634,6 +634,7 @@ class ExamService {
     ExamHeadingText? heading,
     bool autoFormat = false,
     bool numberQuestions = true,
+    bool includeLogo = true,
   }) async {
     // Keep the original PNG/JPEG bytes (fast + small); convert other formats.
     final ({Uint8List data, int w, int h, String kind}) img;
@@ -685,20 +686,20 @@ class ExamService {
 
     // 1) header + footer parts
     files['word/media/school_letterhead.${img.kind}'] = img.data;
-    if (schoolLogo.value.uses(LogoPlace.exam)) {
+    if (includeLogo && schoolLogo.value.uses(LogoPlace.exam)) {
       files['word/media/school_logo.png'] = schoolLogo.value.bytes!;
     }
     files['word/_rels/header_school.xml.rels'] = utf8.encode(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             '<Relationship Id="rId1" Type="$relBase/image" Target="media/school_letterhead.${img.kind}"/>'
-            '${docxLogoRel(LogoPlace.exam, 'rId2')}'
-            '${docxWmRel(LogoPlace.exam, 'rId3')}'
+            '${includeLogo ? docxLogoRel(LogoPlace.exam, 'rId2') : ''}'
+            '${includeLogo ? docxWmRel(LogoPlace.exam, 'rId3') : ''}'
             '</Relationships>');
     files['word/header_school.xml'] = utf8.encode(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<w:hdr $ns>${docxLogoPara(LogoPlace.exam, rid: 'rId2', docPrId: 9101)}'
-            '${docxWatermarkPara(LogoPlace.exam, rid: 'rId3', docPrId: 9301)}'
+            '<w:hdr $ns>${includeLogo ? docxLogoPara(LogoPlace.exam, rid: 'rId2', docPrId: 9101) : ''}'
+            '${includeLogo ? docxWatermarkPara(LogoPlace.exam, rid: 'rId3', docPrId: 9301) : ''}'
             '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing>'
             '<wp:inline distT="0" distB="0" distL="0" distR="0">'
             '<wp:extent cx="$cx" cy="$cy"/><wp:docPr id="9001" name="School letterhead"/>'
@@ -865,6 +866,7 @@ class ExamService {
     required Uint8List letterhead,
     required String footer,
     ExamHeadingText? heading,
+    bool includeLogo = true,
   }) async {
     final bytes = file.bytes;
     if (bytes == null) throw Exception('Could not read file bytes.');
@@ -899,8 +901,8 @@ class ExamService {
     }
     final headerImg = pw.MemoryImage(headerPng);
     final stampImg = pw.MemoryImage(base64Decode(_footerStampBase64));
-    final logoImg = pdfLogoImage(LogoPlace.exam);
-    final wmBg = pdfWatermark(LogoPlace.exam);
+    final logoImg = includeLogo ? pdfLogoImage(LogoPlace.exam) : null;
+    final wmBg = includeLogo ? pdfWatermark(LogoPlace.exam) : null;
     final arFont = await _arabicFont(heading);
     final out = pw.Document();
     for (var i = 0; i < pages.length; i++) {
@@ -2400,6 +2402,7 @@ class ExamService {
     bool addHeading = true,
     bool autoFormat = true,
     bool numberQuestions = true,
+    bool includeLogo = true,
   }) async {
     footer = footer.replaceAll('Teacher: ', '').replaceAll('Teacher:', '');
     final letterhead = await getLetterhead();
@@ -2421,8 +2424,8 @@ class ExamService {
       }
       final headerImg = pw.MemoryImage(headerPng);
       final stampImg = pw.MemoryImage(base64Decode(_footerStampBase64));
-      final logoImg = pdfLogoImage(LogoPlace.exam);
-      final wmBg = pdfWatermark(LogoPlace.exam);
+      final logoImg = includeLogo ? pdfLogoImage(LogoPlace.exam) : null;
+      final wmBg = includeLogo ? pdfWatermark(LogoPlace.exam) : null;
       final arFont = await _arabicFont(heading);
       final out = pw.Document();
       out.addPage(pw.Page(
@@ -2468,9 +2471,14 @@ class ExamService {
         footer: footer,
         heading: heading,
         autoFormat: autoFormat,
-        numberQuestions: numberQuestions)
+        numberQuestions: numberQuestions,
+        includeLogo: includeLogo)
         : await stampDocument(
-        file: file, letterhead: letterhead, footer: footer, heading: heading);
+        file: file,
+        letterhead: letterhead,
+        footer: footer,
+        heading: heading,
+        includeLogo: includeLogo);
     return (
     bytes: stamped,
     isDocx: isDocx,
@@ -4861,6 +4869,13 @@ class LogoDialog extends StatefulWidget {
 class _LogoDialogState extends State<LogoDialog> {
   bool _busy = false;
 
+  @override
+  void initState() {
+    super.initState();
+    // keeps the sign-in page's copy of an already saved logo up to date
+    if (schoolLogo.value.bytes != null) schoolLogo.mirrorToLogin();
+  }
+
   Future<void> _run(Future<void> Function() job, [String? okMsg]) async {
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _busy = true);
@@ -5522,6 +5537,8 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
   final messenger = ScaffoldMessenger.of(context);
   final needBase = s.paperBaseExam.isEmpty && exam != s.currentExam;
   var base = s.currentExam;
+  // forms hidden from students for this exam (all released by default)
+  final closedForms = <String>{...s.closedFormsOf(exam)};
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -5532,8 +5549,21 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text('"$exam" is opened for teachers and students and the other '
-                  'exams are closed. The Exam Manager table (papers received, '
-                  'exam dates) is kept separately for each exam.'),
+                  'exams are closed. Attendance of "$exam" is opened too, and '
+                  'attendance of the other exams is closed. The Exam Manager '
+                  'table (papers received, exam dates) is kept separately for '
+                  'each exam.'),
+              const SizedBox(height: 14),
+              _FormReleasePicker(
+                closed: closedForms,
+                onToggle: (f, on) =>
+                    setD(() => on ? closedForms.remove(f) : closedForms.add(f)),
+                onSet: (c) => setD(() {
+                  closedForms
+                    ..clear()
+                    ..addAll(c);
+                }),
+              ),
               if (needBase) ...[
                 const SizedBox(height: 14),
                 const Text('The papers saved in Exam Manager so far belong to:',
@@ -5565,13 +5595,146 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
     await appSettings.update({
       'activeExam': exam,
       'closedExams': [for (final e in s.examOptions) if (e != exam) e],
+      // Attendance follows the exam: the active exam's attendance is opened,
+      // the other exams' attendance is closed (same rule as the exams).
+      'attendanceClosedExams': [
+        for (final e in s.examOptions) if (e != exam) e
+      ],
+      'examFormsClosed': {
+        SchoolService.subjectKey(exam): [
+          for (final f in ExamService.forms)
+            if (closedForms.contains(f)) f
+        ],
+      },
       if (needBase) 'paperBaseExam': base,
     });
-    messenger.showSnackBar(
-        SnackBar(content: Text('"$exam" is now the active exam')));
+    messenger.showSnackBar(SnackBar(
+        content: Text('"$exam" is now the active exam (attendance open)')));
   } catch (e) {
     messenger.showSnackBar(SnackBar(
         content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
+  }
+}
+
+/// Chips to choose which forms are released to the student users (results
+/// and attendance). Ticked = released, unticked = hidden from that form.
+class _FormReleasePicker extends StatelessWidget {
+  final Set<String> closed;
+  final void Function(String form, bool released) onToggle;
+  // replaces the whole closed set at once (quick buttons)
+  final void Function(Set<String> closed) onSet;
+  const _FormReleasePicker(
+      {required this.closed, required this.onToggle, required this.onSet});
+
+  @override
+  Widget build(BuildContext context) {
+    final forms = ExamService.forms;
+    return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Release to students (results and attendance):',
+              style: TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          const Text(
+              'Ticked forms can see this exam online. Untick a form to hide '
+                  'the results and attendance from its students.',
+              style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, runSpacing: 6, children: [
+            for (final f in forms)
+              FilterChip(
+                label: Text(f),
+                selected: !closed.contains(f),
+                onSelected: (v) => onToggle(f, v),
+              ),
+          ]),
+          const SizedBox(height: 10),
+          const Text('Quick choice:',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          Wrap(spacing: 8, runSpacing: 6, children: [
+            ActionChip(
+              avatar: const Icon(Icons.lock_open, size: 16),
+              label: const Text('Open all'),
+              onPressed: () => onSet(<String>{}),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.lock, size: 16),
+              label: const Text('Close all'),
+              onPressed: () => onSet({...forms}),
+            ),
+            for (final f in forms)
+              ActionChip(
+                label: Text('Only $f'),
+                onPressed: () =>
+                    onSet({for (final g in forms) if (g != f) g}),
+              ),
+          ]),
+        ]);
+  }
+}
+
+/// Lets the administrator choose which forms see [exam] (results and
+/// attendance) on their student accounts, without switching the active exam.
+Future<void> editReleasedForms(BuildContext context, String exam) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final closed = <String>{...appSettings.value.closedFormsOf(exam)};
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: Text('Forms released for "$exam"'),
+        content: _FormReleasePicker(
+          closed: closed,
+          onToggle: (f, on) =>
+              setD(() => on ? closed.remove(f) : closed.add(f)),
+          onSet: (c) => setD(() {
+            closed
+              ..clear()
+              ..addAll(c);
+          }),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save')),
+        ],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  try {
+    await appSettings.update({
+      'examFormsClosed': {
+        SchoolService.subjectKey(exam): [
+          for (final f in ExamService.forms)
+            if (closed.contains(f)) f
+        ],
+      },
+    });
+    messenger.showSnackBar(
+        SnackBar(content: Text('Forms released for "$exam" saved')));
+  } catch (e) {
+    messenger.showSnackBar(SnackBar(
+        content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
+  }
+}
+
+/// The form (Form1...) of a student, from the student's section ('' unknown).
+Future<String> _studentFormOf(String studentId) async {
+  try {
+    final db = FirebaseFirestore.instance;
+    final st = await db.collection('students').doc(studentId).get();
+    final sid = '${st.data()?['sectionId'] ?? ''}';
+    if (sid.isEmpty) return '';
+    final sec = await db.collection('sections').doc(sid).get();
+    return sec.exists ? SectionInfo.fromDoc(sec).form : '';
+  } catch (_) {
+    return '';
   }
 }
 
@@ -5667,33 +5830,38 @@ class ExamTableScreen extends StatelessWidget {
     final service = ExamService();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Exam Manager'),
+        title: ValueListenableBuilder<String>(
+          valueListenable: appName,
+          builder: (_, name, __) => Text(name),
+        ),
         actions: [
           const AccountBadge(),
-          _DownloadAllButton(service: service),
-          _UploadAllButton(service: service),
-          if (!teacherScope.value.scoped)
+          // Hidden for teacher (and student) accounts.
+          if (!teacherScope.value.scoped) ...[
+            _DownloadAllButton(service: service),
+            _UploadAllButton(service: service),
             IconButton(
               tooltip: 'Remind the teachers of pending exams',
               icon: const Icon(Icons.notifications_active_outlined),
               onPressed: () => _remindPending(context, service),
             ),
-          IconButton(
-            tooltip: 'School letterhead (general header)',
-            icon: const Icon(Icons.image),
-            onPressed: () => showDialog(
-              context: context,
-              builder: (_) => LetterheadDialog(service: service),
+            IconButton(
+              tooltip: 'School letterhead (general header)',
+              icon: const Icon(Icons.image),
+              onPressed: () => showDialog(
+                context: context,
+                builder: (_) => LetterheadDialog(service: service),
+              ),
             ),
-          ),
-          IconButton(
-            tooltip: 'Exam heading (general)',
-            icon: const Icon(Icons.edit_note),
-            onPressed: () => showDialog(
-              context: context,
-              builder: (_) => ExamHeadingDialog(service: service),
+            IconButton(
+              tooltip: 'Exam heading (general)',
+              icon: const Icon(Icons.edit_note),
+              onPressed: () => showDialog(
+                context: context,
+                builder: (_) => ExamHeadingDialog(service: service),
+              ),
             ),
-          ),
+          ],
           IconButton(
             tooltip: 'Change password',
             icon: const Icon(Icons.lock_reset),
@@ -6227,7 +6395,8 @@ class _ExamCell extends StatelessWidget {
 // ======================= ASSIGNMENTS =======================
 //
 // Works like the Exam tab (subject rows x form columns, one button per
-// cell, school letterhead + footer added to every uploaded file), but each
+// cell), but only the school letterhead + footer are added to every uploaded
+// file (no exam heading table, marks, time or exam formatting). Each
 // button holds ANY NUMBER of assignments instead of one file.
 // Firestore: assignments/{id} (details) and assignmentFiles/{id} (the file).
 
@@ -6362,13 +6531,11 @@ class AssignmentService {
 
   /// Saves only the teacher name, footer, marks and time (no file needed).
   Future<void> saveDetails(String subject, String form,
-      {required String teacher, String marks = '', String allowedTime = ''}) {
+      {required String teacher}) {
     return _details.set({
       AssignmentRecord.keyFor(subject, form): {
         'teacherName': teacher,
         'footer': footerFor(subject, form, teacher),
-        'marks': marks,
-        'allowedTime': allowedTime,
       },
     }, SetOptions(merge: true));
   }
@@ -6393,11 +6560,6 @@ class AssignmentService {
     required String title,
     required String teacher,
     required PlatformFile file,
-    String marks = '',
-    String allowedTime = '',
-    bool addHeading = true,
-    bool autoFormat = true,
-    bool numberQuestions = true,
     void Function(String status)? onStatus,
   }) async {
     final letterhead = await exams.getLetterhead();
@@ -6410,24 +6572,21 @@ class AssignmentService {
     final isDocx = (file.extension ?? '').toLowerCase() == 'docx';
     final footer = footerFor(subject, form, teacher);
 
-    onStatus?.call('Adding letterhead, heading and footer...');
-    final ExamHeadingText? heading = addHeading
-        ? (await exams.getHeading())
-        .build(subject, form, marks: marks, time: allowedTime)
-        : null;
+    onStatus?.call('Adding letterhead and footer...');
     final Uint8List stamped = isDocx
         ? await exams.stampDocx(
         docx: bytes,
         letterhead: letterhead,
         footer: footer,
-        heading: heading,
-        autoFormat: autoFormat,
-        numberQuestions: numberQuestions)
+        heading: null,
+        autoFormat: false,
+        numberQuestions: false,
+        includeLogo: false)
         : await exams.stampDocument(
         file: file,
         letterhead: letterhead,
         footer: footer,
-        heading: heading);
+        includeLogo: false);
 
     final baseName = file.name.replaceAll(RegExp(r'\.[^.]+$'), '');
     final fileName = isDocx ? file.name : '$baseName.pdf';
@@ -6459,17 +6618,14 @@ class AssignmentService {
       'title': title,
       'teacherName': teacher,
       'footer': footer,
-      'marks': marks,
-      'allowedTime': allowedTime,
       'fileName': fileName,
       'size': stamped.length,
       'createdBy': uid,
       'createdAt': FieldValue.serverTimestamp(),
     });
-    // Remember the teacher / marks / time for this button (like the exams).
+    // Remember the teacher for this button.
     try {
-      await saveDetails(subject, form,
-          teacher: teacher, marks: marks, allowedTime: allowedTime);
+      await saveDetails(subject, form, teacher: teacher);
     } catch (_) {}
   }
 
@@ -6598,9 +6754,104 @@ class _AssignmentScreenState extends State<AssignmentScreen> {
   late final Stream<Map<String, AssignmentDetails>> _detailsStream =
   _service.watchDetails();
   Map<String, AssignmentDetails> _details = const {};
+  Map<String, List<AssignmentRecord>> _lastData = const {};
+  TeacherScope? _lastScope;
+  bool _printing = false;
 
   static const _headStyle =
   TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16);
+
+  /// Prints a report of how many assignments were received per subject/form.
+  Future<void> _printReport() async {
+    final sc = _lastScope;
+    if (sc == null || _printing) return;
+    setState(() => _printing = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final letterhead = await _service.exams.getLetterhead();
+      final head = letterhead == null ? null : pw.MemoryImage(letterhead);
+      int count(String s, String f) =>
+          (_lastData[AssignmentRecord.keyFor(s, f)] ?? const []).length;
+      final forms = sc.formList;
+      final rowsData = <List<String>>[];
+      final colTotals = List<int>.filled(forms.length, 0);
+      var grand = 0;
+      for (final s in sc.subjectList) {
+        var rowTotal = 0;
+        final cells = <String>[s];
+        for (var i = 0; i < forms.length; i++) {
+          if (!sc.allows(s, forms[i])) {
+            cells.add('-');
+            continue;
+          }
+          final n = count(s, forms[i]);
+          rowTotal += n;
+          colTotals[i] += n;
+          cells.add('$n');
+        }
+        grand += rowTotal;
+        cells.add('$rowTotal');
+        rowsData.add(cells);
+      }
+      rowsData.add([
+        'Total',
+        for (final t in colTotals) '$t',
+        '$grand',
+      ]);
+      final doc = pw.Document();
+      doc.addPage(pw.MultiPage(
+        pageTheme: pw.PageTheme(
+            pageFormat: PdfPageFormat.a4,
+            margin: const pw.EdgeInsets.symmetric(horizontal: 28, vertical: 28)),
+        build: (_) => [
+          if (head != null)
+            pw.Image(head, width: double.infinity, fit: pw.BoxFit.fitWidth),
+          pw.SizedBox(height: 12),
+          pw.Center(
+            child: pw.Text('ASSIGNMENTS RECEIVED',
+                style: pw.TextStyle(
+                    fontSize: 18, fontWeight: pw.FontWeight.bold)),
+          ),
+          pw.SizedBox(height: 4),
+          pw.Center(
+            child: pw.Text(
+                'Date: ${DateFormat('dd/MM/yyyy').format(DateTime.now())}',
+                style: const pw.TextStyle(fontSize: 11)),
+          ),
+          pw.SizedBox(height: 14),
+          pw.TableHelper.fromTextArray(
+            headers: ['Subject', ...forms, 'Total'],
+            data: rowsData,
+            border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.6),
+            headerStyle: pw.TextStyle(
+                color: PdfColors.white,
+                fontWeight: pw.FontWeight.bold,
+                fontSize: 12),
+            headerDecoration:
+            const pw.BoxDecoration(color: PdfColors.blue700),
+            cellStyle: const pw.TextStyle(fontSize: 12),
+            cellHeight: 26,
+            cellAlignments: {
+              0: pw.Alignment.centerLeft,
+              for (var i = 1; i <= forms.length + 1; i++)
+                i: pw.Alignment.center,
+            },
+            oddRowDecoration:
+            const pw.BoxDecoration(color: PdfColors.grey200),
+          ),
+        ],
+      ));
+      final bytes = await doc.save();
+      if (mounted) setState(() => _printing = false);
+      await Printing.layoutPdf(
+          name: 'Assignments-received', onLayout: (_) async => bytes);
+    } catch (e) {
+      messenger.showSnackBar(
+          SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+    } finally {
+      if (mounted) setState(() => _printing = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -6608,23 +6859,28 @@ class _AssignmentScreenState extends State<AssignmentScreen> {
       appBar: AppBar(
         title: const Text('Assignments'),
         actions: [
-          _AssignmentDownloadAll(service: _service),
           IconButton(
-            tooltip: 'Exam heading (general)',
-            icon: const Icon(Icons.edit_note),
-            onPressed: () => showDialog(
-              context: context,
-              builder: (_) => ExamHeadingDialog(service: _service.exams),
-            ),
+            tooltip: 'Print assignments received',
+            icon: _printing
+                ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.print),
+            onPressed: _printing ? null : _printReport,
           ),
-          IconButton(
-            tooltip: 'School letterhead (general header)',
-            icon: const Icon(Icons.image),
-            onPressed: () => showDialog(
-              context: context,
-              builder: (_) => LetterheadDialog(service: _service.exams),
+          // Download-all and letterhead are hidden for teacher accounts.
+          if (!teacherScope.value.scoped) ...[
+            _AssignmentDownloadAll(service: _service),
+            IconButton(
+              tooltip: 'School letterhead (general header)',
+              icon: const Icon(Icons.image),
+              onPressed: () => showDialog(
+                context: context,
+                builder: (_) => LetterheadDialog(service: _service.exams),
+              ),
             ),
-          ),
+          ],
           const SizedBox(width: 8),
         ],
       ),
@@ -6642,9 +6898,11 @@ class _AssignmentScreenState extends State<AssignmentScreen> {
                 return const Center(child: CircularProgressIndicator());
               }
               final data = snap.data!;
+              _lastData = data;
               return ValueListenableBuilder<TeacherScope>(
                 valueListenable: teacherScope,
                 builder: (context, sc, _) {
+                  _lastScope = sc;
                   if (sc.subjectList.isEmpty || sc.formList.isEmpty) {
                     return const Center(
                       child: Padding(
@@ -6772,24 +7030,55 @@ class _AssignmentCell extends StatelessWidget {
               style: const TextStyle(fontSize: 12, color: Colors.black54),
             ),
           ),
-        // The button IS the upload button; it opens the list of assignments.
-        ElevatedButton.icon(
-          onPressed: () => showDialog(
-            context: context,
-            builder: (_) => AssignmentDialog(
-                subject: subject, form: form, service: service),
-          ),
-          icon: Icon(has ? Icons.check : Icons.upload_file, size: 16),
-          label: Text(has
-              ? '${items.length} assignment${items.length == 1 ? '' : 's'}'
-              : 'Pending'),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: has ? kGreen : kRed,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            minimumSize: const Size(0, 34),
-            shape:
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        // The pill IS the upload button; it opens the list of assignments.
+        // The round badge shows how many assignments were received.
+        Material(
+          color: has ? const Color(0xFFE8F8EF) : const Color(0xFFFDECEA),
+          shape: StadiumBorder(
+              side: BorderSide(color: has ? kGreen : kRed, width: 1.2)),
+          child: InkWell(
+            customBorder: const StadiumBorder(),
+            onTap: () => showDialog(
+              context: context,
+              builder: (_) => AssignmentDialog(
+                  subject: subject, form: form, service: service),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(5, 5, 12, 5),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Container(
+                  constraints:
+                  const BoxConstraints(minWidth: 26, minHeight: 26),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  decoration: BoxDecoration(
+                    color: has ? kGreen : kRed,
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text('${items.length}',
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14)),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  items.length == 1 ? 'Assignment' : 'Assignments',
+                  style: TextStyle(
+                      color: has
+                          ? const Color(0xFF1E8449)
+                          : const Color(0xFFB03A2E),
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13),
+                ),
+                const SizedBox(width: 6),
+                Icon(has ? Icons.add_circle_outline : Icons.upload_file,
+                    size: 16,
+                    color: has
+                        ? const Color(0xFF1E8449)
+                        : const Color(0xFFB03A2E)),
+              ]),
+            ),
           ),
         ),
       ],
@@ -6825,15 +7114,8 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
   final _title = TextEditingController();
   final _teacher = TextEditingController();
   final _footer = TextEditingController();
-  final _marks = TextEditingController();
-  final _time = TextEditingController();
   late final Stream<List<AssignmentRecord>> _stream =
   widget.service.watchFor(widget.subject, widget.form);
-  // The starting ticks come from Settings > Exam upload.
-  bool _addHeading = appSettings.value.uploadHeading;
-  bool _autoFormat = appSettings.value.uploadAutoFormat;
-  bool _numberQuestions = appSettings.value.uploadNumber;
-  ExamHeading? _heading; // general heading, loaded from Firestore
   PlatformFile? _file;
   bool _busy = false;
   String? _status;
@@ -6847,9 +7129,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
   @override
   void initState() {
     super.initState();
-    widget.service.exams.getHeading().then((h) {
-      if (mounted) setState(() => _heading = h);
-    }).catchError((_) {});
     _loadDetails();
   }
 
@@ -6873,8 +7152,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
           _footer.text = AssignmentService.footerFor(
               widget.subject, widget.form, t);
         }
-        if (_marks.text.isEmpty) _marks.text = d.marks;
-        if (_time.text.isEmpty) _time.text = d.allowedTime;
       });
     } catch (_) {}
   }
@@ -6884,8 +7161,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
     _title.dispose();
     _teacher.dispose();
     _footer.dispose();
-    _marks.dispose();
-    _time.dispose();
     super.dispose();
   }
 
@@ -6922,9 +7197,7 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
     final nav = Navigator.of(context);
     try {
       await widget.service.saveDetails(widget.subject, widget.form,
-          teacher: _teacher.text.trim(),
-          marks: _marks.text.trim(),
-          allowedTime: _time.text.trim());
+          teacher: _teacher.text.trim());
       nav.pop();
       messenger.showSnackBar(const SnackBar(content: Text('Saved')));
     } catch (e) {
@@ -6979,11 +7252,10 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
         current: ExamRecord.empty(widget.subject, widget.form),
         file: f,
         footer: _footer.text.trim(),
-        marks: _marks.text.trim(),
-        allowedTime: _time.text.trim(),
-        addHeading: _addHeading,
-        autoFormat: _autoFormat,
-        numberQuestions: _numberQuestions,
+        addHeading: false,
+        autoFormat: false,
+        numberQuestions: false,
+        includeLogo: false,
       );
       if (!mounted) return;
       if (p.isDocx) {
@@ -7026,11 +7298,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
         title: title,
         teacher: _teacher.text.trim(),
         file: f,
-        marks: _marks.text.trim(),
-        allowedTime: _time.text.trim(),
-        addHeading: _addHeading,
-        autoFormat: _autoFormat,
-        numberQuestions: _numberQuestions,
         onStatus: (t) {
           if (mounted) setState(() => _status = t);
         },
@@ -7121,8 +7388,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final preview = _heading?.build(widget.subject, widget.form,
-        marks: _marks.text, time: _time.text);
     return AlertDialog(
       title: Text('${widget.subject} · ${widget.form}'),
       content: SizedBox(
@@ -7152,75 +7417,6 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
                 border: OutlineInputBorder(),
               ),
             ),
-            const SizedBox(height: 12),
-            Row(children: [
-              Expanded(
-                child: TextField(
-                  controller: _marks,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Marks',
-                    hintText: _heading?.marks,
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _time,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Allowed time',
-                    hintText: _heading?.defaultTimeFor(widget.subject),
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-              ),
-            ]),
-            const Padding(
-              padding: EdgeInsets.only(top: 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Leave Marks / Allowed time empty to use the general values.',
-                  style: TextStyle(fontSize: 11, color: Colors.black54),
-                ),
-              ),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _addHeading,
-              onChanged: _busy
-                  ? null
-                  : (v) => setState(() => _addHeading = v ?? true),
-              title: const Text('Add exam heading table on the first page'),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _autoFormat,
-              onChanged: _busy
-                  ? null
-                  : (v) => setState(() => _autoFormat = v ?? true),
-              title: const Text(
-                  'Titles and questions bold, options (a, b, c, d) regular'),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _numberQuestions,
-              onChanged: (_busy || !_autoFormat)
-                  ? null
-                  : (v) => setState(() => _numberQuestions = v ?? true),
-              title: const Text('Number the questions 1. 2. 3. in each part'),
-            ),
-            if (_addHeading && preview != null) _headingPreview(preview),
             const SizedBox(height: 16),
             // The assignments already uploaded for this button.
             StreamBuilder<List<AssignmentRecord>>(
@@ -8809,7 +9005,7 @@ class HomeScreen extends StatelessWidget {
     _HomeItem(
       page: AppPages.attendance,
       title: 'Attendance',
-      subtitle: 'Mark daily attendance for a section',
+      subtitle: 'Mark exam attendance for a section',
       icon: Icons.fact_check,
       color: kGreen,
       builder: (_) => const AttendanceScreen(),
@@ -8876,10 +9072,16 @@ class HomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Row(mainAxisSize: MainAxisSize.min, children: [
-          AppLogo(place: LogoPlace.home, height: 36),
-          SizedBox(width: 10),
-          Text('Exam Manager'),
+        title: Row(mainAxisSize: MainAxisSize.min, children: [
+          const AppLogo(place: LogoPlace.home, height: 36),
+          const SizedBox(width: 10),
+          Flexible(
+            child: ValueListenableBuilder<String>(
+              valueListenable: appName,
+              builder: (_, name, __) =>
+                  Text(name, overflow: TextOverflow.ellipsis),
+            ),
+          ),
         ]),
         actions: [
           const AccountBadge(),
@@ -10752,6 +10954,22 @@ class SchoolLogoController extends ValueNotifier<SchoolLogo> {
         throw Exception('Saving timed out. Check the internet connection.');
       });
 
+  /// The sign-in page is shown before anybody is signed in, so it cannot read
+  /// settings/logo. A copy of the image is kept in public/login (the same
+  /// document as hideSignUp and appName). Failures are ignored: the logo is
+  /// still saved, it just will not show on the sign-in page.
+  Future<void> mirrorToLogin([Uint8List? png]) async {
+    final bytes = png ?? value.bytes;
+    try {
+      await FirebaseFirestore.instance.collection('public').doc('login').set({
+        'logoBase64':
+        bytes == null ? FieldValue.delete() : base64Encode(bytes),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('Sign-in page logo could not be saved: $e');
+    }
+  }
+
   /// Stores a new logo (any PNG / JPG; it is saved as a PNG).
   Future<void> setImage(Uint8List picked) async {
     if (picked.length > 1024 * 1024) {
@@ -10773,13 +10991,17 @@ class SchoolLogoController extends ValueNotifier<SchoolLogo> {
       'w': info.w,
       'h': info.h,
     });
+    await mirrorToLogin(info.png);
   }
 
-  Future<void> removeImage() => update({
-    'logoBase64': FieldValue.delete(),
-    'w': FieldValue.delete(),
-    'h': FieldValue.delete(),
-  });
+  Future<void> removeImage() async {
+    await update({
+      'logoBase64': FieldValue.delete(),
+      'w': FieldValue.delete(),
+      'h': FieldValue.delete(),
+    });
+    await mirrorToLogin(null);
+  }
 }
 
 final schoolLogo = SchoolLogoController();
@@ -11127,6 +11349,15 @@ const _kPartTypes = [
   'Other',
 ];
 
+/// The default name of the app, used until the administrator changes it in
+/// Settings > School > App name.
+const String kDefaultAppName = 'Exam Manager';
+
+/// The name of the app as shown on the sign-in page, the home page and the
+/// Exam table. Signed-in users get it from settings/app; the sign-in page
+/// (shown before anybody is signed in) reads the copy in public/login.
+final ValueNotifier<String> appName = ValueNotifier<String>(kDefaultAppName);
+
 class AppSettings {
   /// First day of the week in the attendance report (DateTime.monday ... sunday).
   final int weekStart;
@@ -11155,6 +11386,16 @@ class AppSettings {
   /// Exams that were closed (unticked) in Settings > Exams. A closed exam is
   /// hidden in Result for teachers and students. At least one exam stays open.
   final List<String> closedExams;
+
+  /// Exams whose ATTENDANCE was closed in Settings > Exams & results >
+  /// Attendance. Teachers cannot mark or change attendance of a closed exam
+  /// (administrators still can). Every exam is open until it is closed.
+  final List<String> attendanceClosedExams;
+
+  /// Forms hidden from STUDENT users for an exam: results and attendance of
+  /// that exam are not released to the students of those forms. Keyed by
+  /// SchoolService.subjectKey(exam). Every form is released until closed.
+  final Map<String, List<String>> examFormsClosed;
 
   /// The exam the administrator made active in Settings > Exams ("" = none
   /// chosen: the default current exam is used).
@@ -11195,6 +11436,9 @@ class AppSettings {
   /// sign-in page reads is mirrored in public/login, see _setHideSignUp).
   final bool hideSignUp;
 
+  /// The name of the app (Settings > School > App name).
+  final String appName;
+
   /// Finance: the text written before every amount (e.g. "USD").
   final String currency;
 
@@ -11214,6 +11458,8 @@ class AppSettings {
     this.rateWarn = 75.0,
     this.exams = const [],
     this.closedExams = const [],
+    this.attendanceClosedExams = const [],
+    this.examFormsClosed = const {},
     this.activeExam = '',
     this.paperBaseExam = '',
     this.sectionSubjects = const [],
@@ -11237,6 +11483,7 @@ class AppSettings {
     this.resultDays = 7,
     this.reportSigners = kDefaultSigners,
     this.hideSignUp = false,
+    this.appName = kDefaultAppName,
     this.currency = 'USD',
     this.monthlyFees = const {},
     this.paymentMethods = const ['Cash', 'Mobile money', 'Bank'],
@@ -11326,6 +11573,24 @@ class AppSettings {
 
   bool isExamOpen(String e) => !closedExams.contains(e);
 
+  /// True when attendance may be marked for exam [e].
+  bool isAttendanceOpen(String e) => !attendanceClosedExams.contains(e);
+
+  /// The forms NOT released to students for exam [e].
+  List<String> closedFormsOf(String e) =>
+      examFormsClosed[SchoolService.subjectKey(e)] ?? const [];
+
+  /// True when students of [form] may see the results and attendance of
+  /// exam [e]. An unknown form ('') is never hidden.
+  bool isFormReleased(String e, String form) =>
+      form.isEmpty || !closedFormsOf(e).contains(form);
+
+  /// '\nNot released: Form1, Form3' (empty when every form is released).
+  String closedFormsLine(String e) {
+    final c = [for (final f in ExamService.forms) if (closedFormsOf(e).contains(f)) f];
+    return c.isEmpty ? '' : '\nNot released to students: ${c.join(', ')}';
+  }
+
   /// The exam date of [subject], or null when it was not set.
   /// Key of a subject's exam date in [subjectDates]: the exam dates are kept
   /// per exam (the base exam keeps the plain subject key).
@@ -11386,6 +11651,8 @@ class AppSettings {
     final ex = m['exams'];
     final ss = m['sectionSubjects'];
     final ce = m['closedExams'];
+    final ace = m['attendanceClosedExams'];
+    final efc = m['examFormsClosed'];
     final grades =
     g is List && g.length == gradeLetters.length && g.every((e) => e is num)
         ? [for (final e in g) (e as num).toDouble()]
@@ -11429,6 +11696,22 @@ class AppSettings {
           if (e is String) e,
       ]
           : d.closedExams,
+      attendanceClosedExams: ace is List
+          ? [
+        for (final e in ace)
+          if (e is String) e,
+      ]
+          : d.attendanceClosedExams,
+      examFormsClosed: efc is Map
+          ? {
+        for (final e in efc.entries)
+          if (e.value is List)
+            '${e.key}': [
+              for (final f in (e.value as List))
+                if (f is String) f,
+            ],
+      }
+          : d.examFormsClosed,
       sectionSubjects: ss is List
           ? [
         for (final e in ss)
@@ -11452,6 +11735,9 @@ class AppSettings {
           ? (m['resultDays'] as num).toInt().clamp(0, 365)
           : d.resultDays,
       hideSignUp: m['hideSignUp'] is bool ? m['hideSignUp'] as bool : d.hideSignUp,
+      appName: m['appName'] is String && (m['appName'] as String).trim().isNotEmpty
+          ? (m['appName'] as String).trim()
+          : d.appName,
       reportSigners: m['reportSigners'] is List
           ? [
         for (final e in (m['reportSigners'] as List))
@@ -11499,6 +11785,7 @@ class AppSettingsController extends ValueNotifier<AppSettings> {
         final m = d.data() ?? <String, dynamic>{};
         ExamService.applyLists(m); // before parsing: sectionSubjects uses it
         value = AppSettings.fromMap(m);
+        appName.value = value.appName;
       },
       onError: (e) => debugPrint('Settings could not be loaded: $e'),
     );
@@ -11510,6 +11797,7 @@ class AppSettingsController extends ValueNotifier<AppSettings> {
     _sub = null;
     ExamService.resetLists();
     value = const AppSettings();
+    appName.value = kDefaultAppName;
   }
 
   /// Saves only the given fields. The live listener then updates [value].
@@ -12351,6 +12639,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       TextEditingController(text: _fmtMark(g)),
   ];
   final _newExam = TextEditingController();
+  late final _appName = TextEditingController(text: appSettings.value.appName);
   late final _sig = [
     for (var i = 0; i < 3; i++)
       (
@@ -12391,7 +12680,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     for (final c in [
-      _good, _warn, _newExam, ..._grade, _cur, _methods, ..._fee.values
+      _good, _warn, _newExam, _appName, ..._grade, _cur, _methods, ..._fee.values
     ]) {
       c.dispose();
     }
@@ -12470,6 +12759,93 @@ class _SettingsScreenState extends State<SettingsScreen> {
       onChanged: _busy ? null : _setHideSignUp,
     ),
   ]);
+
+  /// Saves the app name. The sign-in page is shown before anybody is signed
+  /// in, so the name is also written to public/login (the same document as
+  /// hideSignUp), which the Firestore rules must allow everyone to read.
+  Future<void> _saveAppName() async {
+    final name = _appName.text.trim();
+    if (name.isEmpty) {
+      _toast('Please enter a name.');
+      return;
+    }
+    final ok = await _save({'appName': name}, 'App name saved');
+    if (!ok) return;
+    try {
+      await FirebaseFirestore.instance
+          .collection('public')
+          .doc('login')
+          .set({'appName': name}, SetOptions(merge: true));
+    } catch (e) {
+      _toast('Saved, but the sign-in page could not be updated ($e). '
+          'Allow reading and writing public/login in the Firestore rules.');
+    }
+  }
+
+  Widget _appNameCard() => _card('App name', Icons.badge_outlined, [
+    const Text(
+        'The name shown on the sign-in page, the home page and the exam '
+            'table. Everyone sees the new name.',
+        style: _hint),
+    const SizedBox(height: 12),
+    TextField(
+      controller: _appName,
+      textCapitalization: TextCapitalization.words,
+      decoration: const InputDecoration(
+          labelText: 'App name', border: OutlineInputBorder()),
+      onSubmitted: (_) => _busy ? null : _saveAppName(),
+    ),
+    const SizedBox(height: 12),
+    Row(children: [
+      FilledButton.icon(
+        onPressed: _busy ? null : _saveAppName,
+        icon: const Icon(Icons.save),
+        label: const Text('Save'),
+      ),
+      const SizedBox(width: 8),
+      TextButton(
+        onPressed: _busy
+            ? null
+            : () {
+          _appName.text = kDefaultAppName;
+          _saveAppName();
+        },
+        child: const Text('Reset to default'),
+      ),
+    ]),
+  ]);
+
+  Future<void> _toggleExamAttendance(
+      AppSettings s, String exam, bool open) async {
+    final closed = {...s.attendanceClosedExams};
+    open ? closed.remove(exam) : closed.add(exam);
+    await _save({
+      'attendanceClosedExams': [
+        for (final e in s.examOptions)
+          if (closed.contains(e)) e
+      ]
+    }, open ? 'Attendance of "$exam" opened' : 'Attendance of "$exam" closed');
+  }
+
+  Widget _examAttendanceCard(AppSettings s) =>
+      _card('Exam attendance', Icons.fact_check, [
+        const Text(
+            'Attendance is taken for each exam. Switch an exam on to open its '
+                'attendance: teachers can then mark it. Switch it off to close '
+                'it: teachers can still look at it but cannot change it. '
+                'Every exam is open until you close it.',
+            style: _hint),
+        const SizedBox(height: 6),
+        for (final e in s.examOptions)
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(e),
+            subtitle: Text(s.isAttendanceOpen(e) ? 'Open' : 'Closed'),
+            value: s.isAttendanceOpen(e),
+            onChanged:
+            _busy ? null : (v) => _toggleExamAttendance(s, e, v),
+          ),
+      ]);
 
   Future<void> _saveSigners() async {
     await _save({
@@ -13489,7 +13865,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           subtitle: Text(
               '${e == s.currentExam ? 'ACTIVE - ' : ''}'
                   '${s.isExamOpen(e) ? 'Open' : 'Closed'}\n'
-                  '${s.limitsSummary(e)}'),
+                  '${s.limitsSummary(e)}'
+                  '${s.closedFormsLine(e)}'),
           isThreeLine: true,
           secondary: Row(mainAxisSize: MainAxisSize.min, children: [
             if (e == s.currentExam)
@@ -13506,6 +13883,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onPressed: _busy ? null : () => _makeActive(s, e),
                 child: const Text('Make active'),
               ),
+            IconButton(
+              tooltip: 'Forms released to students',
+              icon: const Icon(Icons.groups_outlined),
+              onPressed: _busy ? null : () => editReleasedForms(context, e),
+            ),
             IconButton(
               tooltip: 'Mark limits',
               icon: const Icon(Icons.tune),
@@ -13667,7 +14049,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   List<(String, List<Widget>)> _tabsOf(int id, AppSettings s) {
     if (id == 0) {
       return <(String, List<Widget>)>[
-        ('School', <Widget>[_schoolCard(), _subjectsCard(s)]),
+        ('School', <Widget>[_appNameCard(), _schoolCard(), _subjectsCard(s)]),
       ];
     }
     if (id == 7) {
@@ -13681,6 +14063,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return <(String, List<Widget>)>[
         ('Exams', <Widget>[_examsCard(s)]),
         ('Grades & rules', <Widget>[_resultsCard(), _signersCard(), const _ReturnDaysCard()]),
+        ('Attendance', <Widget>[_examAttendanceCard(s)]),
         ('Upload', <Widget>[_uploadCard(s)]),
       ];
     }
@@ -15824,9 +16207,22 @@ class SchoolService {
   static String subjectKey(String subject) =>
       subject.trim().replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_');
 
-  String _attId(String sectionId, String dateKey, [String subject = '']) {
+  /// Attendance is kept PER EXAM. Registers saved before this existed belong
+  /// to AppSettings.paperBaseExam and keep their old id; the other exams use
+  /// their own ids (and an `exam` field) so they never mix.
+  static String _examIdKey(String exam) {
+    final base = appSettings.value.paperBaseExam;
+    if (exam.isEmpty || base.isEmpty || exam == base) return '';
+    return subjectKey(exam);
+  }
+
+  String _attId(String sectionId, String dateKey,
+      [String subject = '', String exam = '']) {
     final k = subjectKey(subject);
-    return k.isEmpty ? '${sectionId}_$dateKey' : '${sectionId}_${dateKey}_$k';
+    final e = _examIdKey(exam);
+    final id =
+    k.isEmpty ? '${sectionId}_$dateKey' : '${sectionId}_${dateKey}_$k';
+    return e.isEmpty ? id : '${id}__$e';
   }
 
   static Map<String, String> _recordsOf(Object? r) =>
@@ -15834,24 +16230,29 @@ class SchoolService {
 
   /// studentId -> 'present' | 'absent' | 'late'
   Future<Map<String, String>> getAttendance(String sectionId, String dateKey,
-      {String subject = ''}) async {
-    final d = await _attendance.doc(_attId(sectionId, dateKey, subject)).get();
+      {String subject = '', String exam = ''}) async {
+    final d =
+    await _attendance.doc(_attId(sectionId, dateKey, subject, exam)).get();
     return _recordsOf(d.data()?['records']);
   }
 
   /// studentId -> note written for an absent student ('' = none).
   Future<Map<String, String>> getAttendanceNotes(
       String sectionId, String dateKey,
-      {String subject = ''}) async {
-    final d = await _attendance.doc(_attId(sectionId, dateKey, subject)).get();
+      {String subject = '', String exam = ''}) async {
+    final d =
+    await _attendance.doc(_attId(sectionId, dateKey, subject, exam)).get();
     return _recordsOf(d.data()?['notes']);
   }
 
   Future<void> saveAttendance(
       String sectionId, String dateKey, Map<String, String> records,
-      {String subject = '', Map<String, String> notes = const {}}) {
-    return _attendance.doc(_attId(sectionId, dateKey, subject)).set({
+      {String subject = '',
+        String exam = '',
+        Map<String, String> notes = const {}}) {
+    return _attendance.doc(_attId(sectionId, dateKey, subject, exam)).set({
       'sectionId': sectionId,
+      'exam': exam,
       'date': dateKey,
       'subject': subject.trim(),
       'records': records,
@@ -18598,8 +18999,10 @@ class _StudentResultsBody extends StatefulWidget {
 
 class _StudentResultsBodyState extends State<_StudentResultsBody> {
   late Future<Map<String, ResultMarks>> _f = _load();
+  String _form = ''; // the student's form (to know what is released)
 
   Future<Map<String, ResultMarks>> _load() async {
+    _form = await _studentFormOf(widget.studentId);
     final col = FirebaseFirestore.instance.collection('results');
 // also the marks entered on this student's twin record (class <-> section)
     final twin = (await ResultService().twinMap())[widget.studentId];
@@ -18622,6 +19025,14 @@ class _StudentResultsBodyState extends State<_StudentResultsBody> {
 
   @override
   Widget build(BuildContext context) {
+    // Rebuilds when the admin changes what is open / released in Settings.
+    return ValueListenableBuilder<AppSettings>(
+      valueListenable: appSettings,
+      builder: (context, st, _) => _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
     return FutureBuilder<Map<String, ResultMarks>>(
       future: _f,
       builder: (context, snap) {
@@ -18642,7 +19053,9 @@ class _StudentResultsBodyState extends State<_StudentResultsBody> {
         ];
         final exams = [
           for (final e in withMarks)
-            if (appSettings.value.isExamOpen(e)) e,
+            if (appSettings.value.isExamOpen(e) &&
+                appSettings.value.isFormReleased(e, _form))
+              e,
         ]..sort((a, b) {
           int i(String x) {
             final k = order.indexOf(x);
@@ -18667,7 +19080,7 @@ class _StudentResultsBodyState extends State<_StudentResultsBody> {
                   child: Center(
                       child: Text(
                           closedCount > 0
-                              ? 'Your results are not open yet.\nThe administrator has not opened this exam.'
+                              ? 'Your results are not released yet.\nThe administrator has not opened them for your form.'
                               : 'No results published yet.',
                           textAlign: TextAlign.center)),
                 ),
@@ -19028,7 +19441,12 @@ class _StudentAttendanceBodyState extends State<_StudentAttendanceBody> {
   late Future<List<_AttEntry>> _f = _load();
   String _filter = 'all';
 
-  Future<List<_AttEntry>> _load() => _loadAttendanceOf(widget.studentId);
+  String _form = ''; // the student's form (to know what is released)
+
+  Future<List<_AttEntry>> _load() async {
+    _form = await _studentFormOf(widget.studentId);
+    return _loadAttendanceOf(widget.studentId);
+  }
 
   DateTime? _parse(String k) {
     try {
@@ -19040,6 +19458,14 @@ class _StudentAttendanceBodyState extends State<_StudentAttendanceBody> {
 
   @override
   Widget build(BuildContext context) {
+    // Rebuilds when the admin makes another exam active in Settings.
+    return ValueListenableBuilder<AppSettings>(
+      valueListenable: appSettings,
+      builder: (context, st, _) => _buildBody(st.currentExam),
+    );
+  }
+
+  Widget _buildBody(String activeExam) {
     return FutureBuilder<List<_AttEntry>>(
       future: _f,
       builder: (context, snap) {
@@ -19050,7 +19476,13 @@ class _StudentAttendanceBodyState extends State<_StudentAttendanceBody> {
         if (!snap.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
-        final all = snap.data!;
+        // A student only sees the attendance of the active exam.
+        // ... and only when the exam is released to the student's form.
+        final released = appSettings.value.isFormReleased(activeExam, _form);
+        final all = [
+          for (final e in snap.data!)
+            if (released && e.belongsToExam(activeExam)) e,
+        ];
         final t = _Tally();
         var late = 0;
         for (final e in all) {
@@ -19103,6 +19535,17 @@ class _StudentAttendanceBodyState extends State<_StudentAttendanceBody> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                child: Row(children: [
+                  const Icon(Icons.event_note, size: 18, color: kBlue),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text('Attendance of $activeExam',
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                  ),
+                ]),
+              ),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
@@ -19148,9 +19591,13 @@ class _StudentAttendanceBodyState extends State<_StudentAttendanceBody> {
                         ]),
                       ),
                       if (rows.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Center(child: Text('No attendance records.')),
+                        Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Center(
+                              child: Text(released
+                                  ? 'No attendance records for "$activeExam".'
+                                  : 'Attendance of "$activeExam" is not '
+                                  'released to your class yet.')),
                         ),
                       ...rows,
                     ]),
@@ -19635,9 +20082,22 @@ class StudentDetailScreen extends StatefulWidget {
 
 class _AttEntry {
   final String dateKey, subject, mark, note, docId, sid;
+
+  /// The exam this register was saved for ('' = saved before attendance was
+  /// kept per exam; those belong to AppSettings.paperBaseExam).
+  final String exam;
   const _AttEntry(this.dateKey, this.subject, this.mark,
-      [this.note = '', this.docId = '', this.sid = '']);
+      [this.note = '', this.docId = '', this.sid = '', this.exam = '']);
   bool get present => mark == 'present' || mark == 'late';
+
+  /// True when this register belongs to [examName]. Before a base exam is
+  /// chosen, attendance is not split per exam yet, so everything matches.
+  bool belongsToExam(String examName) {
+    final base = appSettings.value.paperBaseExam;
+    if (base.isEmpty) return true;
+    final e = exam.trim().isEmpty ? base : exam.trim();
+    return e == examName;
+  }
 }
 
 /// Every saved register that has a mark for this student. A student can
@@ -19667,6 +20127,7 @@ Future<List<_AttEntry>> _loadAttendanceOf(String id) async {
           '${(d.data()['notes'] as Map?)?[sid] ?? ''}'.trim(),
           d.id,
           sid,
+          '${d.data()['exam'] ?? ''}'.trim(),
         ),
     ];
   }
@@ -19678,11 +20139,13 @@ Future<List<_AttEntry>> _loadAttendanceOf(String id) async {
       other = await one(twin);
     } catch (_) {}
   }
-  final seen = <String>{for (final e in own) '${e.dateKey}|${e.subject}'};
+  final seen = <String>{
+    for (final e in own) '${e.dateKey}|${e.subject}|${e.exam}'
+  };
   final list = <_AttEntry>[
     ...own,
     for (final e in other)
-      if (seen.add('${e.dateKey}|${e.subject}')) e,
+      if (seen.add('${e.dateKey}|${e.subject}|${e.exam}')) e,
   ]..sort((a, b) {
     final c = b.dateKey.compareTo(a.dateKey);
     return c != 0 ? c : a.subject.compareTo(b.subject);
@@ -23931,6 +24394,13 @@ class AttendanceScreen extends StatefulWidget {
 class _AttendanceScreenState extends State<AttendanceScreen> {
   final _service = SchoolService();
   String? _sectionId;
+  // The exam the attendance belongs to (starts on the current exam).
+  late String _exam = appSettings.value.currentExam;
+
+  /// Administrators (not restricted teachers) may still edit a closed exam.
+  bool get _canEdit =>
+      appSettings.value.isAttendanceOpen(_exam) ||
+          !teacherScope.value.restricted;
 // Selected subjects. Empty = "All subjects" (whole-day register).
 // One or more subjects = the same marks are saved for each of them.
   final Set<String> _subjects = {};
@@ -23970,8 +24440,10 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
       final merged = <String, String>{};
       final mergedNotes = <String, String>{};
       for (final k in keys) {
-        final m = await _service.getAttendance(id, _dateKey, subject: k);
-        final n = await _service.getAttendanceNotes(id, _dateKey, subject: k);
+        final m = await _service.getAttendance(id, _dateKey,
+            subject: k, exam: _exam);
+        final n = await _service.getAttendanceNotes(id, _dateKey,
+            subject: k, exam: _exam);
         for (final e in m.entries) {
           if (merged[e.key] == 'absent') continue;
           merged[e.key] = e.value;
@@ -24059,6 +24531,11 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   Future<void> _save(List<StudentInfo> students) async {
     final id = _sectionId;
     if (id == null) return;
+    if (!_canEdit) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Attendance of "$_exam" is closed.')));
+      return;
+    }
     setState(() => _saving = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
@@ -24075,7 +24552,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
       final keys = _subjects.isEmpty ? <String>[''] : _subjectOrder;
       for (final k in keys) {
         await _service.saveAttendance(id, _dateKey, records,
-            subject: k, notes: notes);
+            subject: k, exam: _exam, notes: notes);
       }
       if (!mounted) return;
       setState(() {
@@ -24157,6 +24634,41 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   Widget _controls() => Padding(
     padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
     child: Column(children: [
+      ValueListenableBuilder<AppSettings>(
+        valueListenable: appSettings,
+        builder: (context, st, _) {
+          final exams = st.examOptions;
+          final value = exams.contains(_exam) ? _exam : null;
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: DropdownButtonFormField<String>(
+              value: value,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Exam',
+                border: OutlineInputBorder(),
+                isDense: true,
+                prefixIcon: Icon(Icons.event_note, size: 20),
+              ),
+              items: [
+                for (final e in exams)
+                  DropdownMenuItem(
+                    value: e,
+                    child: Text(
+                        st.isAttendanceOpen(e) ? e : '$e (closed)',
+                        overflow: TextOverflow.ellipsis),
+                  ),
+              ],
+              onChanged: (v) async {
+                if (v == null || v == _exam) return;
+                if (!await _okToLeave() || !mounted) return;
+                setState(() => _exam = v);
+                _load();
+              },
+            ),
+          );
+        },
+      ),
       Row(children: [
         Expanded(
           flex: 5,
@@ -24263,7 +24775,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
       message: label,
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: _saving
+        onTap: (_saving || !_canEdit)
             ? null
             : () => setState(() {
           if (selected) {
@@ -24469,7 +24981,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           child: SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
-              onPressed: (_saving || _loading) ? null : () => _save(students),
+              onPressed:
+              (_saving || _loading || !_canEdit) ? null : () => _save(students),
               icon: _saving
                   ? const SizedBox(
                   width: 16,
@@ -24527,6 +25040,33 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           constraints: const BoxConstraints(maxWidth: 720),
           child: Column(children: [
             _controls(),
+            ValueListenableBuilder<AppSettings>(
+              valueListenable: appSettings,
+              builder: (context, st, _) => st.isAttendanceOpen(_exam)
+                  ? const SizedBox.shrink()
+                  : Container(
+                width: double.infinity,
+                margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFF4E5),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFFFD699)),
+                ),
+                child: Row(children: [
+                  const Icon(Icons.lock_outline,
+                      size: 18, color: Color(0xFFB26A00)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                        'Attendance of "$_exam" is closed. You can look at '
+                            'it but not change it.',
+                        style: const TextStyle(
+                            fontSize: 13, color: Color(0xFF8A5300))),
+                  ),
+                ]),
+              ),
+            ),
             Expanded(child: body),
           ]),
         ),
@@ -32040,8 +32580,118 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
 
   List<StudentInfo> get _shown => [
     for (final s in _inScope)
-      if (_stuFilter == null || _stuState[s.id] == _stuFilter) s
+      if (_stuFilter == null ||
+          (_stuFilter == 'failed' ? _isFailed(s) : _stuState[s.id] == _stuFilter))
+        s
   ];
+
+  /// Valid marks typed for a student right now (live, from the boxes).
+  List<double> _valsOf(StudentInfo s) {
+    final row = _c[s.id];
+    if (row == null) return const [];
+    return [
+      for (final sub in _subjects)
+        if (!_isBad(row[sub]!.text, s.id) &&
+            !_isAbsentText(row[sub]!.text) &&
+            row[sub]!.text.trim().isNotEmpty)
+          double.parse(row[sub]!.text.trim()),
+    ];
+  }
+
+  double? _totalOf(StudentInfo s) {
+    final v = _valsOf(s);
+    return v.isEmpty ? null : v.fold<double>(0.0, (a, b) => a + b);
+  }
+
+  double? _avgOf(StudentInfo s) {
+    final v = _valsOf(s);
+    return v.isEmpty ? null : v.fold<double>(0.0, (a, b) => a + b) / v.length;
+  }
+
+  String _gradeFor(StudentInfo s, double avg) =>
+      _gradeOf(avg, max: _gradeMax(widget.exam, SchoolService.formOf(s)));
+
+  /// Failed = has marks and the average is below the lowest grade limit
+  /// (grade F in Settings > Grades & rules).
+  bool _isFailed(StudentInfo s) {
+    final a = _avgOf(s);
+    return a != null && _gradeFor(s, a) == 'F';
+  }
+
+  Future<void> _printFailed() async {
+    final failed = [for (final s in _inScope) if (_isFailed(s)) s];
+    if (failed.isEmpty) {
+      setState(() => _error = 'No failed students to print.');
+      return;
+    }
+    try {
+      final doc = pw.Document();
+      final theme = pw.ThemeData.withFont(
+          base: pw.Font.times(), bold: pw.Font.timesBold());
+      final scopeText = _sel.isEmpty
+          ? 'All classes'
+          : (_sel.toList()..sort()).map((c) => c.isEmpty ? 'No class' : c).join(', ');
+      pw.Widget cell(String t, {bool bold = false}) => pw.Padding(
+          padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          child: pw.Text(t,
+              style: pw.TextStyle(
+                  fontSize: 10,
+                  fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal)));
+      final rows = <pw.TableRow>[
+        pw.TableRow(
+          decoration: const pw.BoxDecoration(color: PdfColors.grey300),
+          children: [
+            for (final h in ['#', 'Student', 'Class', 'Total', 'Average', 'Phone'])
+              cell(h, bold: true),
+          ],
+        ),
+        for (var i = 0; i < failed.length; i++)
+          pw.TableRow(children: [
+            cell('${i + 1}'),
+            cell(failed[i].name),
+            cell(widget.sectionLabels[failed[i].id] ?? ''),
+            cell(_fmtMark(double.parse(_totalOf(failed[i])!.toStringAsFixed(1)))),
+            cell(_fmtMark(double.parse(_avgOf(failed[i])!.toStringAsFixed(1)))),
+            cell(failed[i].phoneText.isEmpty ? '-' : failed[i].phoneText),
+          ]),
+      ];
+      doc.addPage(pw.MultiPage(
+        theme: theme,
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(28),
+        header: (_) => pw.Padding(
+          padding: const pw.EdgeInsets.only(bottom: 10),
+          child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+            pw.Text('Failed students - ${widget.exam}',
+                style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold)),
+            pw.SizedBox(height: 3),
+            pw.Text('$scopeText  |  ${failed.length} student'
+                '${failed.length == 1 ? '' : 's'}',
+                style: const pw.TextStyle(fontSize: 10)),
+          ]),
+        ),
+        build: (_) => [
+          pw.Table(
+            border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+            columnWidths: const {
+              0: pw.FixedColumnWidth(26),
+              1: pw.FlexColumnWidth(3.2),
+              2: pw.FlexColumnWidth(1.1),
+              3: pw.FlexColumnWidth(1),
+              4: pw.FlexColumnWidth(1),
+              5: pw.FlexColumnWidth(2.4),
+            },
+            children: rows,
+          ),
+        ],
+      ));
+      final bytes = await doc.save();
+      await Printing.layoutPdf(
+          name: 'Failed-students-${widget.exam}', onLayout: (_) async => bytes);
+    } catch (e) {
+      if (mounted) setState(() => _error = 'Could not print: $e');
+    }
+  }
 
   /// How far each student is entered, from the marks that were saved when the
   /// screen opened: Entered = every box has a mark (or Absent / Cheated / New),
@@ -32091,6 +32741,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
       ('entered', 'Entered', count('entered')),
       ('partial', 'Partially entered', count('partial')),
       ('none', 'Not entered', count('none')),
+      ('failed', 'Failed', scope.where(_isFailed).length),
     ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -32365,7 +33016,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                                 overflow: TextOverflow.ellipsis, style: _bulkHead)),
                       ])),
                 const SizedBox(
-                    width: avgW, child: Text('Average', style: _bulkHead)),
+                    width: avgW, child: Text('Total', style: _bulkHead)),
               ]),
             ),
             Expanded(
@@ -32375,16 +33026,8 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 itemBuilder: (context, i) {
                   final s = shown[i];
                   final row = _c[s.id]!;
-                  final vals = <double>[
-                    for (final sub in _subjects)
-                      if (!_isBad(row[sub]!.text, s.id) &&
-                          !_isAbsentText(row[sub]!.text) &&
-                          row[sub]!.text.trim().isNotEmpty)
-                        double.parse(row[sub]!.text.trim()),
-                  ];
-                  final avg = vals.isEmpty
-                      ? null
-                      : vals.fold(0.0, (a, b) => a + b) / vals.length;
+                  final total = _totalOf(s);
+                  final avg = _avgOf(s);
                   return Container(
                     decoration: BoxDecoration(
                       color: i.isOdd ? Colors.white : const Color(0xFFF8FAFC),
@@ -32487,11 +33130,11 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                         ),
                       SizedBox(
                         width: avgW,
-                        child: avg == null
+                        child: (avg == null || total == null)
                             ? const Text('–')
                             : Row(children: [
                           Text(
-                              _fmtMark(double.parse(avg.toStringAsFixed(1))),
+                              _fmtMark(double.parse(total.toStringAsFixed(1))),
                               style: const TextStyle(
                                   fontWeight: FontWeight.w800)),
                           const SizedBox(width: 6),
@@ -32519,6 +33162,18 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
       appBar: AppBar(
         title: Text('${widget.title} · ${widget.exam}'),
         actions: [
+          if (!_loading && _subjects.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Center(
+                child: OutlinedButton.icon(
+                  onPressed: _printFailed,
+                  icon: const Icon(Icons.print),
+                  label: Text('Print failed'
+                      '${_inScope.where(_isFailed).isEmpty ? '' : ' (${_inScope.where(_isFailed).length})'}'),
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
@@ -32550,7 +33205,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700)),
           ),
         ),
-        if (!_loading && _classes.length > 1) _filterBar(),
+        if (!_loading) _filterBar(),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -33268,6 +33923,39 @@ Future<void> main() async {
   }
 }
 
+/// Shown at the top of the sign-in page when no school logo is available:
+/// a round gradient badge with a soft glow and a lock-person icon.
+class _LoginBadge extends StatelessWidget {
+  final double size;
+  const _LoginBadge({required this.size});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF5DADE2), Color(0xFF2E6A92)],
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF2E6A92).withOpacity(0.35),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+        border: Border.all(color: Colors.white, width: 3),
+      ),
+      child: Icon(Icons.lock_person_rounded,
+          size: size * 0.52, color: Colors.white),
+    );
+  }
+}
+
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
   @override
@@ -33303,6 +33991,18 @@ class _LoginScreenState extends State<LoginScreen> {
           .snapshots()
           .listen((d) {
         final hide = d.data()?['hideSignUp'] == true;
+        final lb = d.data()?['logoBase64'];
+        if (lb is String && lb.isNotEmpty && schoolLogo.value.bytes == null) {
+          try {
+            schoolLogo.value = SchoolLogo(bytes: base64Decode(lb));
+          } catch (_) {}
+        }
+        final n = d.data()?['appName'];
+        if (n is String && n.trim().isNotEmpty) {
+          appName.value = n.trim();
+        } else {
+          appName.value = kDefaultAppName;
+        }
         if (!mounted) return;
         setState(() {
           _hideSignUp = hide;
@@ -33829,13 +34529,17 @@ class _LoginScreenState extends State<LoginScreen> {
                   AppLogo(
                     place: LogoPlace.login,
                     height: profileStep ? 80 : 110,
-                    fallback: const Icon(Icons.school,
-                        size: 48, color: Color(0xFF3498DB)),
+                    fallback: _LoginBadge(size: profileStep ? 72 : 92),
                   ),
                   const SizedBox(height: 8),
-                  Text(profileStep ? 'Complete your profile' : 'Exam Manager',
-                      style: const TextStyle(
-                          fontSize: 22, fontWeight: FontWeight.bold)),
+                  ValueListenableBuilder<String>(
+                    valueListenable: appName,
+                    builder: (_, name, __) => Text(
+                        profileStep ? 'Complete your profile' : name,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 22, fontWeight: FontWeight.bold)),
+                  ),
                   const SizedBox(height: 20),
                   if (profileStep)
                     ..._profileForm()
@@ -33942,8 +34646,15 @@ class ExamManagerApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<String>(
+      valueListenable: appName,
+      builder: (_, name, __) => _buildApp(name),
+    );
+  }
+
+  Widget _buildApp(String name) {
     return MaterialApp(
-      title: 'Exam Manager',
+      title: name,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
