@@ -11397,6 +11397,19 @@ class AppSettings {
   /// SchoolService.subjectKey(exam). Every form is released until closed.
   final Map<String, List<String>> examFormsClosed;
 
+  /// Fail rule chosen by the administrator, per exam (key = subjectKey(exam)):
+  /// {'below': 50, 'basis': 'average' | 'total'}. No rule = failed means
+  /// grade F (average below the lowest grade limit).
+  final Map<String, Map<String, dynamic>> failRules;
+
+  /// (below, isTotal) for [e], or null when the administrator set none.
+  ({double below, bool total})? failRuleOf(String e) {
+    final r = failRules[SchoolService.subjectKey(e)];
+    final b = r?['below'];
+    if (r == null || b is! num) return null;
+    return (below: b.toDouble(), total: r['basis'] == 'total');
+  }
+
   /// The exam the administrator made active in Settings > Exams ("" = none
   /// chosen: the default current exam is used).
   final String activeExam;
@@ -11460,6 +11473,7 @@ class AppSettings {
     this.closedExams = const [],
     this.attendanceClosedExams = const [],
     this.examFormsClosed = const {},
+    this.failRules = const {},
     this.activeExam = '',
     this.paperBaseExam = '',
     this.sectionSubjects = const [],
@@ -11702,6 +11716,13 @@ class AppSettings {
           if (e is String) e,
       ]
           : d.attendanceClosedExams,
+      failRules: m['failRules'] is Map
+          ? {
+        for (final e in (m['failRules'] as Map).entries)
+          if (e.value is Map)
+            '${e.key}': Map<String, dynamic>.from(e.value as Map),
+      }
+          : d.failRules,
       examFormsClosed: efc is Map
           ? {
         for (final e in efc.entries)
@@ -32611,11 +32632,121 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   String _gradeFor(StudentInfo s, double avg) =>
       _gradeOf(avg, max: _gradeMax(widget.exam, SchoolService.formOf(s)));
 
-  /// Failed = has marks and the average is below the lowest grade limit
-  /// (grade F in Settings > Grades & rules).
+  /// Failed: by the rule the administrator set for this exam (average or
+  /// total below a number); with no rule = grade F (average below the lowest
+  /// grade limit in Settings > Grades & rules).
   bool _isFailed(StudentInfo s) {
-    final a = _avgOf(s);
-    return a != null && _gradeFor(s, a) == 'F';
+    final r = appSettings.value.failRuleOf(widget.exam);
+    if (r == null) {
+      final a = _avgOf(s);
+      return a != null && _gradeFor(s, a) == 'F';
+    }
+    if (r.total) {
+      // a total is only fair when every box has a mark (or Absent / New)
+      final row = _c[s.id];
+      if (row == null || _subjects.any((x) => row[x]!.text.trim().isEmpty)) {
+        return false;
+      }
+    }
+    final v = r.total ? _totalOf(s) : _avgOf(s);
+    return v != null && v < r.below - 1e-9;
+  }
+
+  String get _failText {
+    final r = appSettings.value.failRuleOf(widget.exam);
+    return r == null
+        ? 'grade F'
+        : '${r.total ? 'total' : 'average'} below ${_fmtMark(r.below)}';
+  }
+
+  /// Only the administrator (not limited to a subject / class) sets the rule.
+  bool get _canSetFail => !teacherScope.value.scoped &&
+      !teacherScope.value.isFinance;
+
+  Future<void> _editFailRule() async {
+    final cur = appSettings.value.failRuleOf(widget.exam);
+    final ctrl = TextEditingController(
+        text: cur == null ? '' : _fmtMark(cur.below));
+    var total = cur?.total ?? false;
+    String? err;
+    // null = cancel, -1 = back to grade F, else the number
+    final res = await showDialog<double>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: const Text('Who is failed?'),
+          content: SizedBox(
+            width: 360,
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment:
+            CrossAxisAlignment.start, children: [
+              Text('Exam: ${widget.exam}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(value: false, label: Text('Average')),
+                  ButtonSegment(value: true, label: Text('Total')),
+                ],
+                selected: {total},
+                onSelectionChanged: (v) => setD(() => total = v.first),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                keyboardType:
+                const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                ],
+                decoration: InputDecoration(
+                  labelText: 'Failed if ${total ? 'total' : 'average'} is below',
+                  helperText: total
+                      ? 'Only students with every box filled are counted.'
+                      : 'For example 10 when each subject is out of 20.',
+                  errorText: err,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ]),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, -1.0),
+                child: const Text('Use grade F')),
+            FilledButton(
+              onPressed: () {
+                final v = double.tryParse(ctrl.text.trim());
+                if (v == null || v <= 0) {
+                  setD(() => err = 'Enter a number above 0.');
+                  return;
+                }
+                Navigator.pop(ctx, v);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+    if (res == null || !mounted) return;
+    final key = SchoolService.subjectKey(widget.exam);
+    try {
+      await appSettings.update({
+        'failRules': {
+          key: res < 0
+              ? FieldValue.delete()
+              : {'below': res, 'basis': total ? 'total' : 'average'},
+        },
+      });
+      if (mounted) setState(() => _error = null);
+    } catch (e) {
+      if (mounted) setState(() => _error = 'Could not save: $e');
+    }
   }
 
   Future<void> _printFailed() async {
@@ -32666,7 +32797,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 3),
             pw.Text('$scopeText  |  ${failed.length} student'
-                '${failed.length == 1 ? '' : 's'}',
+                '${failed.length == 1 ? '' : 's'}  |  Failed = $_failText',
                 style: const pw.TextStyle(fontSize: 10)),
           ]),
         ),
@@ -32788,7 +32919,9 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 style: const TextStyle(fontWeight: FontWeight.w700)),
             for (final f in stats)
               ChoiceChip(
-                label: Text('${f.$2} ${f.$3}'),
+                label: Text(f.$1 == 'failed'
+                    ? '${f.$2} ${f.$3} ($_failText)'
+                    : '${f.$2} ${f.$3}'),
                 selected: _stuFilter == f.$1,
                 onSelected: (_) => setState(() => _stuFilter = f.$1),
               ),
@@ -32815,9 +32948,14 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
     );
   }
 
+  void _onSettings() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    appSettings.addListener(_onSettings);
     _load();
   }
 
@@ -32872,6 +33010,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
 
   @override
   void dispose() {
+    appSettings.removeListener(_onSettings);
     for (final row in _c.values) {
       for (final c in row.values) {
         c.dispose();
@@ -33162,6 +33301,12 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
       appBar: AppBar(
         title: Text('${widget.title} · ${widget.exam}'),
         actions: [
+          if (!_loading && _canSetFail)
+            IconButton(
+              tooltip: 'Set who is failed ($_failText)',
+              onPressed: _editFailRule,
+              icon: const Icon(Icons.tune),
+            ),
           if (!_loading && _subjects.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(right: 8),
