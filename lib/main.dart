@@ -32783,7 +32783,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
         pw.TableRow(
           decoration: const pw.BoxDecoration(color: PdfColors.grey300),
           children: [
-            for (final h in ['#', 'Student', 'Class', 'Total', 'Average', 'Phone'])
+            for (final h in ['#', 'Student', 'Class', 'Total', 'Subjects', 'Phone'])
               cell(h, bold: true),
           ],
         ),
@@ -32793,7 +32793,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
             cell(failed[i].name),
             cell(widget.sectionLabels[failed[i].id] ?? ''),
             cell(_fmtMark(double.parse(_totalOf(failed[i])!.toStringAsFixed(1)))),
-            cell(_fmtMark(double.parse(_avgOf(failed[i])!.toStringAsFixed(1)))),
+            cell('${_valsOf(failed[i]).length}'),
             cell(phoneOf(failed[i]).isEmpty ? '-' : phoneOf(failed[i])),
           ]),
       ];
