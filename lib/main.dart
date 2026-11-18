@@ -29704,6 +29704,8 @@ class ResultService {
                   id: d.id,
                   name: '${d.data()['name'] ?? ''}',
                   sectionId: '${d.data()['sectionId'] ?? ''}',
+                  phone: '${d.data()['phone'] ?? ''}',
+                  phones: _phoneList(d.data()['phones'], d.data()['phone']),
                   studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
                   createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
         ];
@@ -32756,6 +32758,15 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
       return;
     }
     try {
+      var phoneById = <String, StudentInfo>{};
+      try {
+        phoneById = await SchoolService().getAllStudents();
+      } catch (_) {} // no access: use the numbers already loaded
+      String phoneOf(StudentInfo x) {
+        final a = x.phoneText;
+        return a.isNotEmpty ? a : (phoneById[x.id]?.phoneText ?? '');
+      }
+
       final doc = pw.Document();
       final theme = pw.ThemeData.withFont(
           base: pw.Font.times(), bold: pw.Font.timesBold());
@@ -32783,7 +32794,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
             cell(widget.sectionLabels[failed[i].id] ?? ''),
             cell(_fmtMark(double.parse(_totalOf(failed[i])!.toStringAsFixed(1)))),
             cell(_fmtMark(double.parse(_avgOf(failed[i])!.toStringAsFixed(1)))),
-            cell(failed[i].phoneText.isEmpty ? '-' : failed[i].phoneText),
+            cell(phoneOf(failed[i]).isEmpty ? '-' : phoneOf(failed[i])),
           ]),
       ];
       doc.addPage(pw.MultiPage(
