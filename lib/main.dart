@@ -5527,6 +5527,390 @@ class _UploadAllButtonState extends State<_UploadAllButton> {
 }
 
 
+/// The sections of the school are kept FOR EACH EXAM (Monthly1, Mid-term,
+/// Monthly2, Final...). The sections you see (Sections tab, attendance,
+/// results...) are the ones of the active exam. When another exam is made
+/// active, the sections of the exam being left are saved, and the saved
+/// sections of the new exam are brought back: the section documents
+/// (classes and divided sections) and the section of every student.
+/// A new exam that has no saved sections yet starts with NO divided sections:
+/// every class is whole again (each exam must have its own sections).
+/// Stored in examLayouts/{exam} (the lists are saved as text).
+class ExamLayoutService {
+  static final _db = FirebaseFirestore.instance;
+
+  static DocumentReference<Map<String, dynamic>> _ref(String exam) =>
+      _db.collection('examLayouts').doc(SchoolService.subjectKey(exam));
+
+  /// Runs [f]; if it fails, the error says which step failed.
+  static Future<T> _step<T>(String what, Future<T> Function() f) async {
+    try {
+      return await f();
+    } catch (e) {
+      throw Exception('$what failed ($e)');
+    }
+  }
+
+  /// True when [exam] already has its own saved sections.
+  static Future<bool> has(String exam) async {
+    try {
+      return (await _ref(exam).get()).exists;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// True when the saved layout of [exam] is damaged: the same student
+  /// (form + class + name) sits TWICE in the whole class. A good layout has
+  /// at most one copy in the whole class (the other copy is in a section).
+  /// Such a layout was saved by an earlier version and would bring the
+  /// duplicates back, so it must not be restored.
+  static Future<bool> isDuplicated(String exam) async {
+    try {
+      final d = await _ref(exam).get();
+      if (!d.exists) return false;
+      final m = d.data()!;
+      final secs = {
+        for (final e in jsonDecode('${m['sections']}') as List)
+          '${(e as Map)['id']}': SectionInfo(
+              id: '${e['id']}', form: '${e['form']}', name: '${e['name']}')
+      };
+      final tStu = <String, String>{
+        for (final e in (jsonDecode('${m['students']}') as Map).entries)
+          '${e.key}': '${e.value}'
+      };
+      final stu = await _db.collection('students').get();
+      String norm(String n) {
+        final w = n
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+            .split(RegExp(r'\s+'))
+            .where((x) => x.isNotEmpty)
+            .toList()
+          ..sort();
+        return w.join(' ');
+      }
+
+      final seen = <String>{};
+      for (final x in stu.docs) {
+        final sec = secs[tStu[x.id] ?? ''];
+        if (sec == null || sec.isSub) continue;
+        final k = '${sec.form}|${sec.classKey}|${norm('${x.data()['name'] ?? ''}')}';
+        if (!seen.add(k)) return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Finds students that sit TWICE in the same whole class (same form +
+  /// class + name). Returns the records that are the extra copies (the copy
+  /// with a login / a real student number is the one that is kept). With
+  /// [remove] true the extra copies are copied to the collection
+  /// "deletedStudents" (a backup) and then deleted.
+  static Future<int> removeDuplicateStudents({required bool remove}) async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.collection('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.collection('students').get());
+    final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
+    String norm(String n) {
+      final w = n
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+          .split(RegExp(r'\s+'))
+          .where((x) => x.isNotEmpty)
+          .toList()
+        ..sort();
+      return w.join(' ');
+    }
+
+    final groups = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+    for (final x in stu.docs) {
+      final c = info['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || c.isSub) continue;
+      final nm = norm('${x.data()['name'] ?? ''}');
+      if (nm.isEmpty) continue;
+      groups.putIfAbsent('${c.form}|${c.classKey}|$nm', () => []).add(x);
+    }
+    int score(QueryDocumentSnapshot<Map<String, dynamic>> x) {
+      final m = x.data();
+      var v = 0;
+      if ('${m['accountUid'] ?? ''}'.isNotEmpty) v += 4;
+      if ('${m['studentNo'] ?? ''}'.isNotEmpty && m['studentNoAuto'] != true) v += 2;
+      if ('${m['phone'] ?? ''}'.isNotEmpty) v += 1;
+      return v;
+    }
+
+    final extra = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+    for (final g in groups.values) {
+      if (g.length < 2) continue;
+      g.sort((a, b) {
+        final c = score(b).compareTo(score(a));
+        return c != 0 ? c : a.id.compareTo(b.id);
+      });
+      extra.addAll(g.skip(1));
+    }
+    if (!remove) return extra.length;
+    for (var i = 0; i < extra.length; i += 200) {
+      final b = _db.batch();
+      for (final x in extra.skip(i).take(200)) {
+        b.set(_db.collection('deletedStudents').doc(x.id), {
+          ...x.data(),
+          'deletedReason': 'duplicate',
+          'deletedAt': FieldValue.serverTimestamp(),
+        });
+        b.delete(x.reference);
+      }
+      await _step('removing duplicate students', () => b.commit());
+    }
+    return extra.length;
+  }
+
+  /// Deletes the saved layout of [exam] (it then starts again from zero).
+  static Future<void> discard(String exam) =>
+      _step('deleting collection "examLayouts"', () => _ref(exam).delete());
+
+  /// Saves the current sections and the section of every student as the
+  /// layout of [exam].
+  static Future<void> save(String exam) async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.collection('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.collection('students').get());
+    await _step('writing collection "examLayouts"', () => _ref(exam).set({
+      'exam': exam,
+      'sections': jsonEncode([
+        for (final d in secs.docs)
+          {
+            'id': d.id,
+            'form': '${d.data()['form'] ?? ''}',
+            'name': '${d.data()['name'] ?? ''}',
+          }
+      ]),
+      'students': jsonEncode({
+        for (final d in stu.docs) d.id: '${d.data()['sectionId'] ?? ''}'
+      }),
+      'savedAt': FieldValue.serverTimestamp(),
+    }));
+  }
+
+  /// Puts every class back to "zero sections": the divided sections
+  /// (1A-A, 1A-B ...) are removed and all their students go to the whole
+  /// class (1A), which is created again when dividing had removed it.
+  /// A student who already has a copy in the whole class is NOT moved again,
+  /// so the number of students of a class never grows.
+  /// Used for an exam that has no saved sections of its own yet, so it does
+  /// not inherit the sections of the exam that was just left (those stay
+  /// saved in that exam's own layout). Returns how many students moved.
+  static Future<int> resetToUndivided() async {
+    final secsCol = _db.collection('sections');
+    final secs = await _step('reading collection "sections"', () => secsCol.get());
+    final stu = await _step('reading collection "students"',
+            () => _db.collection('students').get());
+    final infos = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
+    final byId = {for (final i in infos) i.id: i};
+
+    // "form|classKey" -> id of its whole-class document (existing or new)
+    final whole = <String, String>{};
+    for (final i in infos) {
+      if (!i.isSub) whole['${i.form}|${i.classKey}'] = i.id;
+    }
+
+    // 1) a whole-class document for every class that only has sections
+    final cb = _db.batch();
+    var created = 0;
+    for (final i in infos) {
+      if (!i.isSub) continue;
+      final key = '${i.form}|${i.classKey}';
+      if (whole.containsKey(key)) continue;
+      final ref = secsCol.doc();
+      whole[key] = ref.id;
+      cb.set(ref, {
+        'form': i.form,
+        'name': i.classKey,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      created++;
+    }
+    if (created > 0) {
+      await _step('writing collection "sections"', () => cb.commit());
+    }
+
+    // 2) the students of every divided section go back to their class,
+    //    but NEVER twice: a student that already has a copy in the whole
+    //    class (same form + class + name) is left alone, so nobody is
+    //    duplicated. Only students that have no whole-class copy are moved.
+    String norm(String n) {
+      final w = n
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+          .split(RegExp(r'\s+'))
+          .where((x) => x.isNotEmpty)
+          .toList()
+        ..sort();
+      return w.join(' ');
+    }
+
+    final inWhole = <String>{};
+    for (final x in stu.docs) {
+      final c = byId['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || c.isSub) continue;
+      inWhole.add('${c.form}|${c.classKey}|${norm('${x.data()['name'] ?? ''}')}');
+    }
+    final moves = <(DocumentReference<Map<String, dynamic>>, String)>[];
+    for (final x in stu.docs) {
+      final cur = byId['${x.data()['sectionId'] ?? ''}'];
+      if (cur == null || !cur.isSub) continue;
+      final to = whole['${cur.form}|${cur.classKey}'];
+      if (to == null) continue;
+      final k = '${cur.form}|${cur.classKey}|${norm('${x.data()['name'] ?? ''}')}';
+      if (inWhole.contains(k)) continue; // already in the class: no duplicate
+      inWhole.add(k); // two section copies of one person: move only one
+      moves.add((x.reference, to));
+    }
+    for (var i = 0; i < moves.length; i += 400) {
+      final b = _db.batch();
+      for (final mv in moves.skip(i).take(400)) {
+        b.update(mv.$1, {'sectionId': mv.$2});
+      }
+      await _step('updating collection "students"', () => b.commit());
+    }
+
+    // 3) the divided sections are removed (they stay saved in the layout of
+    //    the exam they belong to)
+    final subs = [
+      for (final d in secs.docs)
+        if (byId[d.id]!.isSub) d.reference
+    ];
+    for (var i = 0; i < subs.length; i += 400) {
+      final b = _db.batch();
+      for (final r in subs.skip(i).take(400)) {
+        b.delete(r);
+      }
+      await _step('deleting from collection "sections"', () => b.commit());
+    }
+    return moves.length;
+  }
+
+  /// Brings back the saved layout of [exam]. Returns null when [exam] has no
+  /// saved layout (the current sections then stay as they are), otherwise
+  /// how many students changed section.
+  static Future<int?> restore(String exam) async {
+    final d = await _step(
+        'reading collection "examLayouts"', () => _ref(exam).get());
+    if (!d.exists) return null;
+    final m = d.data()!;
+    final tSecs = <Map<String, dynamic>>[
+      for (final e in jsonDecode('${m['sections']}') as List)
+        Map<String, dynamic>.from(e as Map)
+    ];
+    final tStu = <String, String>{
+      for (final e in (jsonDecode('${m['students']}') as Map).entries)
+        '${e.key}': '${e.value}'
+    };
+    final tIds = {for (final t in tSecs) '${t['id']}'};
+    final secsCol = _db.collection('sections');
+    final curSecs =
+    await _step('reading collection "sections"', () => secsCol.get());
+    final curStu = await _step('reading collection "students"',
+            () => _db.collection('students').get());
+    final curInfo = {for (final x in curSecs.docs) x.id: SectionInfo.fromDoc(x)};
+
+    // 1) the section documents of that exam (same ids as when saved)
+    for (var i = 0; i < tSecs.length; i += 400) {
+      final b = _db.batch();
+      for (final t in tSecs.skip(i).take(400)) {
+        b.set(
+            secsCol.doc('${t['id']}'),
+            {
+              'form': t['form'],
+              'name': t['name'],
+              'updatedAt': FieldValue.serverTimestamp(),
+            },
+            SetOptions(merge: true));
+      }
+      await _step('writing collection "sections"', () => b.commit());
+    }
+
+    // 2) every student goes to the section he / she had in that exam; a
+    //    student who is new since then stays where he / she is, or goes to
+    //    the class (or the smallest section of the class) in that layout
+    final plan = <String, String>{};
+    final sizes = {for (final id in tIds) id: 0};
+    final pending = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+    for (final x in curStu.docs) {
+      final now = '${x.data()['sectionId'] ?? ''}';
+      final want = tStu[x.id];
+      if (want != null && tIds.contains(want)) {
+        plan[x.id] = want;
+        sizes[want] = sizes[want]! + 1;
+      } else if (tIds.contains(now)) {
+        plan[x.id] = now;
+        sizes[now] = sizes[now]! + 1;
+      } else {
+        pending.add(x);
+      }
+    }
+    for (final x in pending) {
+      final now = '${x.data()['sectionId'] ?? ''}';
+      final from = curInfo[now];
+      if (from == null) continue;
+      final cands = [
+        for (final t in tSecs)
+          if ('${t['form']}' == from.form &&
+              SectionInfo(id: '', form: '${t['form']}', name: '${t['name']}')
+                  .classKey ==
+                  from.classKey)
+            t
+      ];
+      if (cands.isEmpty) continue;
+      final whole = cands.where((t) => !'${t['name']}'.contains('-')).toList();
+      final pick = whole.isNotEmpty
+          ? '${whole.first['id']}'
+          : ([...cands]..sort((a, b) =>
+          sizes['${a['id']}']!.compareTo(sizes['${b['id']}']!)))
+          .first['id'] as String;
+      plan[x.id] = pick;
+      sizes[pick] = sizes[pick]! + 1;
+    }
+    final moves = [
+      for (final x in curStu.docs)
+        if (plan[x.id] != null && plan[x.id] != '${x.data()['sectionId'] ?? ''}')
+          (x.reference, plan[x.id]!)
+    ];
+    for (var i = 0; i < moves.length; i += 400) {
+      final b = _db.batch();
+      for (final mv in moves.skip(i).take(400)) {
+        b.update(mv.$1, {'sectionId': mv.$2});
+      }
+      await _step('updating collection "students"', () => b.commit());
+    }
+
+    // 3) sections that are not part of that exam's layout are removed (they
+    //    stay saved in the layout of the exam they belong to)
+    //    (a section a student still belongs to, e.g. a student who could
+    //    not be placed, is kept so nobody is left without a section)
+    final usedNow = <String>{
+      for (final x in curStu.docs)
+        plan[x.id] ?? '${x.data()['sectionId'] ?? ''}'
+    };
+    final extra = [
+      for (final x in curSecs.docs)
+        if (!tIds.contains(x.id) && !usedNow.contains(x.id)) x.reference
+    ];
+    for (var i = 0; i < extra.length; i += 400) {
+      final b = _db.batch();
+      for (final r in extra.skip(i).take(400)) {
+        b.delete(r);
+      }
+      await _step('deleting from collection "sections"', () => b.commit());
+    }
+    return moves.length;
+  }
+}
+
 /// Makes [exam] the active exam (asks first). It is opened, the other exams
 /// are closed, and the Exam Manager table shows the papers and exam dates of
 /// that exam. The first time, the admin says which exam the papers saved so
@@ -5539,6 +5923,13 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
   var base = s.currentExam;
   // forms hidden from students for this exam (all released by default)
   final closedForms = <String>{...s.closedFormsOf(exam)};
+  // the sections ALWAYS follow the exam
+  final leaving = s.currentExam;
+  final layoutExists = leaving != exam && await ExamLayoutService.has(exam);
+  // a saved layout that holds duplicated students is never used
+  final layoutBad = layoutExists && await ExamLayoutService.isDuplicated(exam);
+  final hasLayout = layoutExists && !layoutBad;
+  if (!context.mounted) return;
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -5553,6 +5944,24 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
                   'attendance of the other exams is closed. The Exam Manager '
                   'table (papers received, exam dates) is kept separately for '
                   'each exam.'),
+              if (leaving != exam) ...[
+                const SizedBox(height: 10),
+                const Text('Sections switch with the exam',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 2),
+                Text(
+                    hasLayout
+                        ? 'The sections of "$leaving" are saved and the '
+                        'sections of "$exam" (classes, divided sections and '
+                        'the section of every student) are brought back.'
+                        : '"$exam" has no sections of its own yet, so it starts '
+                        'with ZERO divided sections: every class is whole '
+                        'again and you can divide the classes for "$exam". '
+                        'The sections of "$leaving" stay saved and come back '
+                        'when you switch to it. Each exam keeps its own '
+                        'sections.',
+                    style: const TextStyle(fontSize: 12.5)),
+              ],
               const SizedBox(height: 14),
               _FormReleasePicker(
                 closed: closedForms,
@@ -5591,6 +6000,43 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
     ),
   );
   if (ok != true) return;
+  String? layoutNote;
+  if (leaving != exam) {
+    if (!context.mounted) return;
+    final nav = Navigator.of(context, rootNavigator: true);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(children: [
+          CircularProgressIndicator(),
+          SizedBox(width: 18),
+          Expanded(child: Text('Switching the sections...')),
+        ]),
+      ),
+    );
+    try {
+      await ExamLayoutService.save(leaving);
+      if (layoutBad) await ExamLayoutService.discard(exam);
+      final moved = await ExamLayoutService.restore(exam);
+      if (moved == null) {
+        // a new exam has no sections yet: start from zero (undivided
+        // classes) and save that as its own layout right away
+        await ExamLayoutService.resetToUndivided();
+        await ExamLayoutService.save(exam);
+      }
+      layoutNote = moved == null
+          ? 'Sections: "$exam" starts with no divided sections'
+          : 'Sections of "$exam" restored';
+      nav.pop();
+    } catch (e) {
+      nav.pop();
+      messenger.showSnackBar(SnackBar(
+          content: Text('Could not switch the sections: '
+              '${'$e'.replaceFirst('Exception: ', '')}. The exam was not changed.')));
+      return;
+    }
+  }
   try {
     await appSettings.update({
       'activeExam': exam,
@@ -5609,7 +6055,8 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
       if (needBase) 'paperBaseExam': base,
     });
     messenger.showSnackBar(SnackBar(
-        content: Text('"$exam" is now the active exam (attendance open)')));
+        content: Text('"$exam" is now the active exam (attendance open)'
+            '${layoutNote == null ? '' : '. $layoutNote'}')));
   } catch (e) {
     messenger.showSnackBar(SnackBar(
         content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
@@ -8385,6 +8832,24 @@ List<String> formsOfAssignments(Map<String, List<String>> a) => [
     if (a.values.any((l) => l.contains(f))) f
 ];
 
+/// form -> the classes (A, B ...) a teacher is limited to inside that form.
+/// A form that is not in the map = every class of the form.
+Map<String, List<String>> parseFormClasses(Map? m) {
+  final out = <String, List<String>>{};
+  final v = m?['formClasses'];
+  if (v is Map) {
+    for (final f in ExamService.forms) {
+      final l = v[f];
+      if (l is List) {
+        final ks = [for (final e in l) if (e is String && e.isNotEmpty) e.toUpperCase()]
+          ..sort();
+        if (ks.isNotEmpty) out[f] = ks;
+      }
+    }
+  }
+  return out;
+}
+
 /// "Islamic (Form3, Form4) · Maths (Form4)"
 String assignmentsText(Map<String, List<String>> a) => [
   for (final s in ExamService.subjects)
@@ -8406,6 +8871,10 @@ class TeacherScope {
   /// subject -> the forms in which this teacher teaches that subject.
   final Map<String, List<String>> assignments;
 
+  /// form -> the only classes of that form this teacher teaches (a form that
+  /// is missing = every class of it).
+  final Map<String, List<String>> formClasses;
+
   /// A student account: sees only the own record (see [_LinkStudentBody]).
   final bool isStudent;
   final String studentId, sectionId;
@@ -8419,6 +8888,7 @@ class TeacherScope {
     this.subjects = const [],
     this.forms = const [],
     this.assignments = const {},
+    this.formClasses = const {},
     this.isStudent = false,
     this.studentId = '',
     this.sectionId = '',
@@ -8464,7 +8934,14 @@ class TeacherScope {
       return [for (final s in l) if (keys.contains('${s.form}|${s.classKey}')) s];
     }
     if (allSections) return l;
-    return restricted ? [for (final s in l) if (forms.contains(s.form)) s] : l;
+    if (!restricted) return l;
+    return [
+      for (final s in l)
+        if (forms.contains(s.form) &&
+            (formClasses[s.form] == null ||
+                formClasses[s.form]!.contains(s.classKey)))
+          s
+    ];
   }
 }
 
@@ -8526,6 +9003,7 @@ class _ScopeGateState extends State<_ScopeGate> {
                 'subjects': t.subjects,
                 'forms': t.forms,
                 'assignments': t.assignments,
+                'formClasses': t.formClasses,
               };
             }
           } catch (_) {}
@@ -8597,7 +9075,8 @@ class _ScopeGateState extends State<_ScopeGate> {
               if (asg.containsKey(s)) s
           ],
           forms: formsOfAssignments(asg),
-          assignments: asg);
+          assignments: asg,
+          formClasses: parseFormClasses(_teacher));
     } else {
       teacherScope.value = TeacherScope.open;
     }
@@ -16045,20 +16524,43 @@ class SchoolService {
             studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ];
+    // the same student saved twice in this section is listed once
+    final seen = <String>{};
+    l.removeWhere((x) {
+      final k = _personKey(x.name);
+      return k.isNotEmpty && !seen.add(k);
+    });
     l.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return l;
   });
 
   /// sectionId -> number of students
+  /// A person is counted ONCE in a section, even when the same student was
+  /// saved twice there (same name), so a class shows its actual number.
   Stream<Map<String, int>> watchStudentCounts() =>
       _students.snapshots().map((s) {
-        final out = <String, int>{};
+        final people = <String, Set<String>>{};
         for (final d in s.docs) {
           final id = d.data()['sectionId'] as String?;
-          if (id != null) out[id] = (out[id] ?? 0) + 1;
+          if (id == null) continue;
+          final nm = _personKey('${d.data()['name'] ?? ''}');
+          // a student without a name is always counted
+          people.putIfAbsent(id, () => <String>{}).add(nm.isEmpty ? 'id:${d.id}' : nm);
         }
-        return out;
+        return {for (final e in people.entries) e.key: e.value.length};
       });
+
+  /// Same person = same words of the name, in any order and case.
+  static String _personKey(String n) {
+    final w = n
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+        .split(RegExp(r'\s+'))
+        .where((x) => x.isNotEmpty)
+        .toList()
+      ..sort();
+    return w.join(' ');
+  }
 
   /// The next free generated Student IDs: ST0001, ST0002 ...
   Future<List<String>> freshStudentNos(int n) async {
@@ -16652,7 +17154,40 @@ class _SectionsScreenState extends State<SectionsScreen> {
     final service = _service;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Sections'),
+        title: ValueListenableBuilder<AppSettings>(
+          valueListenable: appSettings,
+          builder: (_, st, __) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Sections'),
+              // choose which exam's sections to work with (the sections
+              // switch with the exam)
+              PopupMenuButton<String>(
+                tooltip: 'Choose the exam whose sections you want',
+                padding: EdgeInsets.zero,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12)),
+                onSelected: (e) {
+                  if (e != st.currentExam) switchActiveExam(context, e);
+                },
+                itemBuilder: (_) => [
+                  for (final e in st.examOptions)
+                    CheckedPopupMenuItem<String>(
+                      value: e,
+                      checked: e == st.currentExam,
+                      child: Text(e),
+                    ),
+                ],
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text('Sections of ${st.currentExam}',
+                      style: const TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w500)),
+                  const Icon(Icons.arrow_drop_down, size: 20),
+                ]),
+              ),
+            ],
+          ),
+        ),
         actions: [
           _SectionsTools(service: service),
           const SizedBox(width: 8),
@@ -17374,6 +17909,59 @@ class _SectionsTools extends StatefulWidget {
 
 class _SectionsToolsState extends State<_SectionsTools> {
   bool _busy = false;
+
+  /// Removes students that appear twice in the same class (the extra copy
+  /// is first saved in the "deletedStudents" backup collection).
+  Future<void> _fixDuplicates() async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    int n;
+    try {
+      n = await ExamLayoutService.removeDuplicateStudents(remove: false);
+    } catch (e) {
+      if (mounted) setState(() => _busy = false);
+      messenger.showSnackBar(SnackBar(
+          content: Text('${'$e'.replaceFirst('Exception: ', '')}')));
+      return;
+    }
+    if (mounted) setState(() => _busy = false);
+    if (n == 0) {
+      messenger.showSnackBar(
+          const SnackBar(content: Text('No duplicate students found.')));
+      return;
+    }
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove duplicate students?'),
+        content: Text('$n students appear twice in the same class. One copy '
+            'of each is kept (the one with a login or a student number) and '
+            'the extra copy is removed. The removed copies are saved in the '
+            'backup collection "deletedStudents".'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Remove $n')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      final r = await ExamLayoutService.removeDuplicateStudents(remove: true);
+      messenger.showSnackBar(
+          SnackBar(content: Text('Removed $r duplicate students')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _download() async {
     setState(() => _busy = true);
@@ -22915,6 +23503,23 @@ class DailyAttendanceReport {
       throw Exception('Only an administrator can create the report.');
     }
     final key = DateFormat('yyyy-MM-dd');
+    // leave periods: a student on leave counts as "Leave" on those days
+    final leaves = <Map<String, String>>[];
+    try {
+      final lq = await FirebaseFirestore.instance.collection('studentLeaves').get();
+      for (final d in lq.docs) {
+        final m = d.data();
+        leaves.add({
+          'studentId': '${m['studentId'] ?? ''}',
+          'from': '${m['from'] ?? ''}',
+          'to': '${m['to'] ?? ''}',
+        });
+      }
+    } catch (_) {}
+    bool onLeave(String sid, String date) => leaves.any((l) =>
+    l['studentId'] == sid &&
+        l['from']!.compareTo(date) <= 0 &&
+        l['to']!.compareTo(date) >= 0);
     final snap = await FirebaseFirestore.instance
         .collection('dailyAttendance')
         .where('date', isGreaterThanOrEqualTo: key.format(from))
@@ -23016,8 +23621,16 @@ class DailyAttendanceReport {
             : a['name']!.toLowerCase().compareTo(b['name']!.toLowerCase());
       });
 
-      Map<String, dynamic> marksOf(Map<String, dynamic> r) =>
-          r['marks'] is Map ? Map<String, dynamic>.from(r['marks'] as Map) : {};
+      Map<String, dynamic> marksOf(Map<String, dynamic> r) {
+        final m = r['marks'] is Map
+            ? Map<String, dynamic>.from(r['marks'] as Map)
+            : <String, dynamic>{};
+        // a student on leave that day is shown as Leave
+        for (final s in students) {
+          if (onLeave(s['id']!, '${r['date']}')) m[s['id']!] = 'l';
+        }
+        return m;
+      }
 
       if (single) {
         final bySession = {
@@ -23028,7 +23641,7 @@ class DailyAttendanceReport {
           var pr = 0, ab = 0;
           for (final sh in shifts) {
             final v = bySession[sh]?[s['id']];
-            if (v == null) continue;
+            if (v == null || v == 'l') continue;
             if (v == 'a') {
               ab++;
             } else {
@@ -23044,7 +23657,9 @@ class DailyAttendanceReport {
             for (final sh in shifts)
               bySession[sh] == null || bySession[sh]![s['id']] == null
                   ? '-'
-                  : (bySession[sh]![s['id']] == 'a' ? 'Absent' : 'Present'),
+                  : (bySession[sh]![s['id']] == 'a'
+                  ? 'Absent'
+                  : (bySession[sh]![s['id']] == 'l' ? 'Leave' : 'Present')),
           ]);
         }
         if (rows.isEmpty) continue;
@@ -23055,8 +23670,11 @@ class DailyAttendanceReport {
             notes.add('${_shiftName[sh]}: attendance was not taken.');
           } else {
             final ab = students.where((s) => m[s['id']] == 'a').length;
-            final pr = students.where((s) => m[s['id']] != null).length - ab;
-            notes.add('${_shiftName[sh]}: Present $pr, Absent $ab');
+            final lv = students.where((s) => m[s['id']] == 'l').length;
+            final pr =
+                students.where((s) => m[s['id']] != null).length - ab - lv;
+            notes.add('${_shiftName[sh]}: Present $pr, Absent $ab'
+                '${lv > 0 ? ', Leave $lv' : ''}');
           }
         }
         if (status.isNotEmpty) {
@@ -23083,11 +23701,15 @@ class DailyAttendanceReport {
         mine.sort((x, y) => '${x['date']}${x['session']}'
             .compareTo('${y['date']}${y['session']}'));
         for (final s in students) {
-          var pr = 0, ab = 0;
+          var pr = 0, ab = 0, lv = 0;
           final absentOn = <String, List<String>>{}; // date -> shifts
           for (final r in mine) {
             final v = marksOf(r)[s['id']];
             if (v == null) continue;
+            if (v == 'l') {
+              lv++;
+              continue;
+            }
             if (v == 'a') {
               ab++;
               absentOn
@@ -23112,6 +23734,7 @@ class DailyAttendanceReport {
             s['phone']!.isEmpty ? '-' : s['phone']!,
             '$pr',
             '$ab',
+            '$lv',
             '${pr + ab}',
             absentText.isEmpty ? '-' : absentText,
           ]);
@@ -23128,13 +23751,14 @@ class DailyAttendanceReport {
             'Phone',
             'Present',
             'Absent',
+            'Leave',
             'Sessions',
             'Absent on (shift)'
           ],
           rows: rows,
-          weights: const [0.7, 3.4, 1.4, 2.1, 1.0, 1.0, 1.1, 3.8],
-          left: const {1, 7},
-          text: const {1, 2, 3, 7},
+          weights: const [0.7, 3.3, 1.3, 2.0, 1.0, 1.0, 0.9, 1.1, 3.6],
+          left: const {1, 8},
+          text: const {1, 2, 3, 8},
           notes: [
             'Registers taken: ${mine.length} (Shift A: $a, Shift B: $b)',
             'Class attendance: ${pct(tp, tn)}',
@@ -23227,7 +23851,9 @@ class DailyAttendanceReport {
                             ? PdfColors.red800
                             : (tb.rows[r][c] == 'Present'
                             ? PdfColors.green800
-                            : null)),
+                            : (tb.rows[r][c] == 'Leave'
+                            ? PdfColors.blue800
+                            : null))),
                 ]),
             ],
           ),
@@ -23497,7 +24123,9 @@ class DailyAttendanceReport {
                 zebraRow: r.isOdd,
                 color: tb.rows[r][c] == 'Absent'
                     ? 'C62828'
-                    : (tb.rows[r][c] == 'Present' ? '2E7D32' : null)),
+                    : (tb.rows[r][c] == 'Present'
+                    ? '2E7D32'
+                    : (tb.rows[r][c] == 'Leave' ? '1565C0' : null))),
         ]));
       }
       body.write('</w:tbl>');
@@ -23592,6 +24220,207 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
   _db.collection('students').snapshots();
 
   String? _classId;
+
+  // ---- leave periods (studentLeaves) ----
+  // each: id, studentId, from, to (yyyy-MM-dd), reason
+  List<Map<String, String>> _leaves = [];
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _leaveSub;
+  Set<String> _leaveIds = {}; // students on leave on the shown day
+  static const _leaveColor = Color(0xFF1565C0);
+
+  @override
+  void initState() {
+    super.initState();
+    _leaveSub = _db.collection('studentLeaves').snapshots().listen((q) {
+      if (!mounted) return;
+      setState(() {
+        _leaves = [
+          for (final d in q.docs)
+            {
+              'id': d.id,
+              'studentId': '${d.data()['studentId'] ?? ''}',
+              'from': '${d.data()['from'] ?? ''}',
+              'to': '${d.data()['to'] ?? ''}',
+              'reason': '${d.data()['reason'] ?? ''}',
+            }
+        ];
+      });
+    }, onError: (_) {});
+  }
+
+  @override
+  void dispose() {
+    _leaveSub?.cancel();
+    super.dispose();
+  }
+
+  Map<String, String>? _leaveOf(String sid) {
+    final k = _dateKey;
+    for (final l in _leaves) {
+      if (l['studentId'] == sid &&
+          l['from']!.compareTo(k) <= 0 &&
+          l['to']!.compareTo(k) >= 0) {
+        return l;
+      }
+    }
+    return null;
+  }
+
+  String _shortDay(String key) {
+    final dt = DateTime.tryParse(key);
+    return dt == null ? key : DateFormat('EEE d MMM yyyy').format(dt);
+  }
+
+  /// Gives a student leave for a period (the days then show as Leave).
+  Future<void> _leaveDialog(Map<String, String> stu) async {
+    final fmt = DateFormat('yyyy-MM-dd');
+    var from = _date, to = _date;
+    final reason = TextEditingController();
+    String? err;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
+        final mine = _leaves.where((l) => l['studentId'] == stu['id']).toList()
+          ..sort((a, b) => b['from']!.compareTo(a['from']!));
+        Future<void> pick(bool isFrom) async {
+          final p = await showDatePicker(
+            context: ctx,
+            initialDate: isFrom ? from : to,
+            firstDate: DateTime(2020),
+            lastDate: DateTime.now().add(const Duration(days: 400)),
+          );
+          if (p == null) return;
+          setD(() {
+            final d = DateTime(p.year, p.month, p.day);
+            if (isFrom) {
+              from = d;
+              if (to.isBefore(d)) to = d;
+            } else {
+              to = d;
+              if (from.isAfter(d)) from = d;
+            }
+          });
+        }
+
+        return AlertDialog(
+          title: Row(children: [
+            const Icon(Icons.event_busy, color: _leaveColor),
+            const SizedBox(width: 8),
+            Expanded(child: Text('Leave · ${stu['name']}')),
+          ]),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (mine.isNotEmpty) ...[
+                      const Text('Leave of this student',
+                          style: TextStyle(fontWeight: FontWeight.w700)),
+                      for (final l in mine)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(l['from'] == l['to']
+                              ? _shortDay(l['from']!)
+                              : '${_shortDay(l['from']!)}  -  ${_shortDay(l['to']!)}'),
+                          subtitle: l['reason']!.isEmpty
+                              ? null
+                              : Text(l['reason']!),
+                          trailing: IconButton(
+                            tooltip: 'Cancel this leave',
+                            icon: const Icon(Icons.delete_outline,
+                                color: _absentColor),
+                            onPressed: () async {
+                              try {
+                                await _db
+                                    .collection('studentLeaves')
+                                    .doc(l['id'])
+                                    .delete();
+                                _leaves.removeWhere((x) => x['id'] == l['id']);
+                                setD(() {});
+                                if (mounted) setState(() {});
+                              } catch (e) {
+                                setD(() => err = 'Could not cancel: $e');
+                              }
+                            },
+                          ),
+                        ),
+                      const Divider(),
+                    ],
+                    const Text('Give a new leave',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 8),
+                    Wrap(spacing: 10, runSpacing: 10, children: [
+                      OutlinedButton.icon(
+                        onPressed: () => pick(true),
+                        icon: const Icon(Icons.calendar_today, size: 18),
+                        label: Text('From ${DateFormat('EEE d MMM yyyy').format(from)}'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () => pick(false),
+                        icon: const Icon(Icons.event, size: 18),
+                        label: Text('To ${DateFormat('EEE d MMM yyyy').format(to)}'),
+                      ),
+                    ]),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: reason,
+                      decoration: const InputDecoration(
+                        labelText: 'Reason (optional)',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    if (err != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(err!,
+                            style: const TextStyle(color: Colors.red)),
+                      ),
+                  ]),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close')),
+            FilledButton.icon(
+              icon: const Icon(Icons.save, size: 18),
+              label: const Text('Give leave'),
+              onPressed: () async {
+                try {
+                  final ref = await _db.collection('studentLeaves').add({
+                    'studentId': stu['id'],
+                    'studentName': stu['name'],
+                    'sectionId': _classId,
+                    'from': fmt.format(from),
+                    'to': fmt.format(to),
+                    'reason': reason.text.trim(),
+                    'byUid': FirebaseAuth.instance.currentUser?.uid,
+                    'createdAt': FieldValue.serverTimestamp(),
+                  });
+                  _leaves.add({
+                    'id': ref.id,
+                    'studentId': stu['id']!,
+                    'from': fmt.format(from),
+                    'to': fmt.format(to),
+                    'reason': reason.text.trim(),
+                  });
+                  if (mounted) setState(() => _dirty = true);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                } catch (e) {
+                  setD(() => err = 'Could not save: $e');
+                }
+              },
+            ),
+          ],
+        );
+      }),
+    );
+    reason.dispose();
+  }
 
   // ---- report (admin) ----
   DateTime _rFrom = _monday(DateTime.now());
@@ -23791,7 +24620,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
         _marks = {
           if (m is Map)
             for (final e in m.entries)
-              if ('${e.value}' != 'p') '${e.key}': 'a'
+              if ('${e.value}' != 'p' && '${e.value}' != 'l') '${e.key}': 'a'
         };
         _loading = false;
       });
@@ -23813,9 +24642,10 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
         'sectionId': id,
         'date': _dateKey,
         'session': _session,
-        // every student of the class: p = ticked, a = unticked
+        // every student of the class: p = ticked, a = unticked, l = on leave
         'marks': {
-          for (final sid in _current) sid: _marks[sid] == 'a' ? 'a' : 'p'
+          for (final sid in _current)
+            sid: _leaveIds.contains(sid) ? 'l' : (_marks[sid] == 'a' ? 'a' : 'p')
         },
         'byUid': me.uid,
         'byName': me.name.isEmpty ? me.email : me.name,
@@ -24115,8 +24945,17 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
           ? c
           : a['name']!.toLowerCase().compareTo(b['name']!.toLowerCase());
     });
-    final absent = students.where((r) => _marks[r['id']] == 'a').length;
-    final present = students.length - absent;
+    final leaveOf = <String, Map<String, String>>{
+      for (final r in students)
+        if (_leaveOf(r['id']!) != null) r['id']!: _leaveOf(r['id']!)!
+    };
+    _leaveIds = leaveOf.keys.toSet();
+    String stOf(Map<String, String> r) => leaveOf.containsKey(r['id'])
+        ? 'l'
+        : (_marks[r['id']] == 'a' ? 'a' : 'p');
+    final onLeave = leaveOf.length;
+    final absent = students.where((r) => stOf(r) == 'a').length;
+    final present = students.length - absent - onLeave;
     // how many numbers are vacant (a removed student)
     final usedNos = {for (final r in students) noOf[r['id']]!};
     final vacantTotal = usedNos.isEmpty
@@ -24133,8 +24972,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
           items.add(-g);
         }
       }
-      if (_show == 'all' ||
-          (_show == 'a') == (_marks[students[i]['id']] == 'a')) {
+      if (_show == 'all' || stOf(students[i]) == _show) {
         items.add(i);
       }
       if (n > prevNo) prevNo = n;
@@ -24246,6 +25084,20 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                     fontSize: 12)),
             onSelected: (_) => setState(() => _show = 'a'),
           ),
+          if (onLeave > 0 || _show == 'l')
+            ChoiceChip(
+              visualDensity: VisualDensity.compact,
+              showCheckmark: false,
+              selected: _show == 'l',
+              selectedColor: _leaveColor.withOpacity(0.2),
+              side: const BorderSide(color: _leaveColor),
+              label: Text('Leave $onLeave',
+                  style: const TextStyle(
+                      color: _leaveColor,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 12)),
+              onSelected: (_) => setState(() => _show = 'l'),
+            ),
           if (_exists)
             const Chip(
               visualDensity: VisualDensity.compact,
@@ -24263,28 +25115,56 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
         ]),
         const SizedBox(height: 10),
         Row(children: [
-          TextButton.icon(
-            onPressed: !canEdit || students.isEmpty
-                ? null
-                : () => setState(() {
-              _marks.clear();
-              _dirty = true;
-            }),
-            icon: const Icon(Icons.check_box, size: 18),
-            label: const Text('Tick all'),
-          ),
-          TextButton.icon(
-            onPressed: !canEdit || students.isEmpty
-                ? null
-                : () => setState(() {
-              for (final r in students) {
-                _marks[r['id']!] = 'a';
+          // ONE checkbox for the whole class: ticked = everybody present
+          // (green), unticked = everybody absent (red). Students on leave
+          // are not touched.
+          Builder(builder: (_) {
+            final eligible = [
+              for (final r in students)
+                if (!leaveOf.containsKey(r['id'])) r
+            ];
+            final nAbs = eligible.where((r) => _marks[r['id']] == 'a').length;
+            final bool? allVal = eligible.isEmpty
+                ? false
+                : (nAbs == 0 ? true : (nAbs == eligible.length ? false : null));
+            final col = allVal == true
+                ? _presentColor
+                : (allVal == false ? _absentColor : Colors.orange.shade700);
+            void toggle() => setState(() {
+              if (allVal == true) {
+                for (final r in eligible) {
+                  _marks[r['id']!] = 'a';
+                }
+              } else {
+                for (final r in eligible) {
+                  _marks.remove(r['id']);
+                }
               }
               _dirty = true;
-            }),
-            icon: const Icon(Icons.check_box_outline_blank, size: 18),
-            label: const Text('Untick all'),
-          ),
+            });
+            final on = canEdit && eligible.isNotEmpty;
+            return InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: on ? toggle : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Checkbox(
+                    tristate: true,
+                    value: allVal,
+                    activeColor: col,
+                    side: BorderSide(color: col, width: 2),
+                    onChanged: on ? (_) => toggle() : null,
+                  ),
+                  Text('All',
+                      style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14.5,
+                          color: col)),
+                ]),
+              ),
+            );
+          }),
           const Spacer(),
           FilledButton.icon(
             onPressed: !canEdit || _saving || (_exists && !_dirty)
@@ -24311,7 +25191,9 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
           else if (items.isEmpty)
               _msg(_show == 'a'
                   ? 'No student is absent.'
-                  : 'No student is present.')
+                  : (_show == 'l'
+                  ? 'No student is on leave on this day.'
+                  : 'No student is present.'))
             else
               for (final i in items)
                 if (i < 0)
@@ -24376,27 +25258,67 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                                           fontSize: 11.5, color: Colors.black54)),
                               ]),
                         ),
-                        Text(_marks[students[i]['id']] == 'a' ? 'Absent' : 'Present',
-                            style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                        if (leaveOf.containsKey(students[i]['id'])) ...[
+                          Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                const Text('Leave',
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: _leaveColor)),
+                                Text(
+                                    'until ${DateFormat('d MMM').format(DateTime.tryParse(leaveOf[students[i]['id']]!['to']!) ?? _date)}',
+                                    style: const TextStyle(
+                                        fontSize: 10.5,
+                                        color: Colors.black54)),
+                              ]),
+                          IconButton(
+                            tooltip: 'Edit or cancel this leave',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.event_busy,
+                                color: _leaveColor),
+                            onPressed: () => _leaveDialog(students[i]),
+                          ),
+                        ] else ...[
+                          Text(
+                              _marks[students[i]['id']] == 'a'
+                                  ? 'Absent'
+                                  : 'Present',
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: _marks[students[i]['id']] == 'a'
+                                      ? _absentColor
+                                      : _presentColor)),
+                          Checkbox(
+                            value: _marks[students[i]['id']] != 'a',
+                            activeColor: _presentColor,
+                            side: BorderSide(
                                 color: _marks[students[i]['id']] == 'a'
                                     ? _absentColor
-                                    : _presentColor)),
-                        Checkbox(
-                          value: _marks[students[i]['id']] != 'a',
-                          activeColor: _presentColor,
-                          onChanged: !canEdit
-                              ? null
-                              : (on) => setState(() {
-                            if (on == true) {
-                              _marks.remove(students[i]['id']);
-                            } else {
-                              _marks[students[i]['id']!] = 'a';
-                            }
-                            _dirty = true;
-                          }),
-                        ),
+                                    : _presentColor,
+                                width: 2),
+                            onChanged: !canEdit
+                                ? null
+                                : (on) => setState(() {
+                              if (on == true) {
+                                _marks.remove(students[i]['id']);
+                              } else {
+                                _marks[students[i]['id']!] = 'a';
+                              }
+                              _dirty = true;
+                            }),
+                          ),
+                          if (canEdit)
+                            IconButton(
+                              tooltip: 'Give leave for a period',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.event_busy_outlined,
+                                  color: Colors.black38),
+                              onPressed: () => _leaveDialog(students[i]),
+                            ),
+                        ],
                       ]),
                     ),
                   ),
@@ -32817,6 +33739,9 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
   // entered (null = all students; entered | partial | none)
   final Set<String> _sel = {}; // ticked classes (empty = all classes)
   String? _stuFilter;
+
+  /// show the empty marks of every subject under the "Empty marks" chip
+  bool _emptyOpen = true;
   final Map<String, String> _stuState = {}; // student id -> entered|partial|none
 
   /// Only "Absent" (not New / Cheated): shown in grey, not red, so it is not
@@ -33118,11 +34043,16 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
     final scope = _inScope;
     // empty marks (live): boxes without any mark in the shown classes
     var emptyMarks = 0;
+    // empty boxes of each subject (same shown classes)
+    final emptyBySubject = <String, int>{for (final sub in _subjects) sub: 0};
     for (final s in scope) {
       final row = _c[s.id];
       if (row == null) continue;
       for (final sub in _subjects) {
-        if ((row[sub]?.text ?? '').trim().isEmpty) emptyMarks++;
+        if ((row[sub]?.text ?? '').trim().isEmpty) {
+          emptyMarks++;
+          emptyBySubject[sub] = (emptyBySubject[sub] ?? 0) + 1;
+        }
       }
     }
     return Padding(
@@ -33175,25 +34105,83 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                     '${_loading ? '' : _shown.length}'),
                 onDeleted: () => setState(() => _stuFilter = null),
               ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: const Color(0xFFFDECEA),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: const Color(0xFFC62828)),
+            InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => setState(() => _emptyOpen = !_emptyOpen),
+              child: Container(
+                padding:
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFDECEA),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: const Color(0xFFC62828)),
+                ),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.edit_off,
+                      size: 14, color: Color(0xFFC62828)),
+                  const SizedBox(width: 4),
+                  Text('Empty marks $emptyMarks',
+                      style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFC62828))),
+                  Icon(
+                      _emptyOpen ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                      color: const Color(0xFFC62828)),
+                ]),
               ),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                const Icon(Icons.edit_off, size: 14, color: Color(0xFFC62828)),
-                const SizedBox(width: 4),
-                Text('Empty marks $emptyMarks',
-                    style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFFC62828))),
-              ]),
             ),
           ],
         ),
+        if (_emptyOpen) ...[
+          const SizedBox(height: 8),
+          // empty boxes by subject, and the total of all empty boxes
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text('Empty by subject:',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              for (final sub in _subjects)
+                Container(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: (emptyBySubject[sub] ?? 0) > 0
+                        ? const Color(0xFFFDECEA)
+                        : const Color(0xFFE8F5E9),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                        color: (emptyBySubject[sub] ?? 0) > 0
+                            ? const Color(0xFFC62828)
+                            : const Color(0xFF2E7D32)),
+                  ),
+                  child: Text('$sub ${emptyBySubject[sub] ?? 0}',
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: (emptyBySubject[sub] ?? 0) > 0
+                              ? const Color(0xFFC62828)
+                              : const Color(0xFF2E7D32))),
+                ),
+              Container(
+                padding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFC62828),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Text('Total empty boxes $emptyMarks',
+                    style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white)),
+              ),
+            ],
+          ),
+        ],
       ]),
     );
   }
@@ -35821,7 +36809,11 @@ class TeacherInfo {
 
   /// subject -> the forms in which this person teaches it.
   final Map<String, List<String>> assignments;
+
+  /// form -> only these classes of the form (missing = the whole form).
+  final Map<String, List<String>> formClasses;
   const TeacherInfo({
+    this.formClasses = const {},
     this.allSections = false,
     required this.id,
     required this.name,
@@ -35867,6 +36859,7 @@ class TeacherInfo {
           : [for (final s in ExamService.subjects) if (asg.containsKey(s)) s],
       forms: asg.isEmpty ? list('forms') : formsOfAssignments(asg),
       assignments: asg,
+      formClasses: parseFormClasses(m),
       allSections: m['allSections'] == true,
     );
   }
@@ -36169,6 +37162,7 @@ class TeacherService {
       'subjects': t.subjects,
       'forms': t.forms,
       'assignments': t.assignments,
+      'formClasses': t.formClasses,
       'allSections': t.allSections,
       'updatedBy': FirebaseAuth.instance.currentUser?.uid,
       'updatedAt': FieldValue.serverTimestamp(),
@@ -36176,7 +37170,7 @@ class TeacherService {
 // keep a subject that was just removed.
     }, SetOptions(mergeFields: [
       'name', 'role', 'phone', 'email', 'subjects', 'forms', 'assignments',
-      'allSections', 'updatedBy', 'updatedAt',
+      'formClasses', 'allSections', 'updatedBy', 'updatedAt',
     ]));
     await _ensureUser(ref.id, t);
     return ref.id;
@@ -36255,6 +37249,25 @@ Future<void> editTeacherDialog(BuildContext context,
       e.key: {...e.value},
   };
   String? error, assignError;
+// form -> the classes (A, B ...) that exist in it, read from the sections
+  final classKeys = <String, List<String>>{};
+  try {
+    final qs = await FirebaseFirestore.instance.collection('sections').get();
+    final tmp = <String, Set<String>>{};
+    for (final d in qs.docs) {
+      final sec = SectionInfo.fromDoc(d);
+      if (sec.classKey.isNotEmpty) (tmp[sec.form] ??= <String>{}).add(sec.classKey);
+    }
+    for (final e in tmp.entries) {
+      classKeys[e.key] = e.value.toList()..sort();
+    }
+  } catch (_) {}
+  if (!context.mounted) return;
+// form -> the classes this person is limited to (empty = the whole form)
+  final fcl = <String, Set<String>>{
+    for (final e in (t?.formClasses ?? const <String, List<String>>{}).entries)
+      e.key: {...e.value},
+  };
 
   final result = await showDialog<TeacherInfo>(
     context: context,
@@ -36476,6 +37489,62 @@ Future<void> editTeacherDialog(BuildContext context,
                           ),
                         ),
                   ],
+                  // optional: limit a form to some classes (e.g. Form1 -> 1A only)
+                  if (assign.isNotEmpty &&
+                      formsOfAssignments({
+                        for (final e in assign.entries) e.key: e.value.toList()
+                      }).any((f) => (classKeys[f] ?? const <String>[]).isNotEmpty)) ...[
+                    const SizedBox(height: 8),
+                    const Text('Classes (optional)',
+                        style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 2),
+                    Text(
+                        'Leave "All classes" to teach the whole form, or tick '
+                            'only the classes this person teaches (for example '
+                            'Form1: 1A).',
+                        style: TextStyle(
+                            fontSize: 12.5, color: Colors.grey.shade700)),
+                    const SizedBox(height: 8),
+                    for (final f in formsOfAssignments({
+                      for (final e in assign.entries) e.key: e.value.toList()
+                    }))
+                      if ((classKeys[f] ?? const <String>[]).isNotEmpty)
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                          decoration: BoxDecoration(
+                            border: Border.all(color: Colors.grey.shade300),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(f,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700)),
+                              const SizedBox(height: 6),
+                              Wrap(spacing: 6, runSpacing: 6, children: [
+                                FilterChip(
+                                  label: const Text('All classes'),
+                                  selected: (fcl[f] ?? const <String>{}).isEmpty,
+                                  onSelected: (_) => setD(() => fcl.remove(f)),
+                                ),
+                                for (final k in classKeys[f]!)
+                                  FilterChip(
+                                    label: Text(SectionInfo.code(f, k)),
+                                    selected: fcl[f]?.contains(k) ?? false,
+                                    onSelected: (on) => setD(() {
+                                      final set = fcl.putIfAbsent(f, () => <String>{});
+                                      on ? set.add(k) : set.remove(k);
+                                      if (set.isEmpty) fcl.remove(f);
+                                    }),
+                                  ),
+                              ]),
+                            ],
+                          ),
+                        ),
+                  ],
                   if (assignError != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
@@ -36523,6 +37592,13 @@ Future<void> editTeacherDialog(BuildContext context,
                   subjects: asg.keys.toList(),
                   forms: formsOfAssignments(asg),
                   assignments: asg,
+                  formClasses: {
+                    // only forms still taught; all classes ticked = no limit
+                    for (final f in formsOfAssignments(asg))
+                      if ((fcl[f] ?? const <String>{}).isNotEmpty &&
+                          (fcl[f]!.length < (classKeys[f]?.length ?? 0)))
+                        f: (fcl[f]!.toList()..sort()),
+                  },
                   allSections: allSec,
                 ),
               );
@@ -36621,6 +37697,243 @@ class _TeachersScreenState extends State<TeachersScreen> {
         t.subjects.any((s) => s.toLowerCase().contains(q));
   }
 
+  static const _palette = [
+    Color(0xFF1E88E5), Color(0xFF8E24AA), Color(0xFF00897B), Color(0xFFF4511E),
+    Color(0xFF3949AB), Color(0xFFC0CA33), Color(0xFFD81B60), Color(0xFF6D4C41),
+  ];
+
+  Color _avatarColor(String name) =>
+      _palette[name.codeUnits.fold<int>(0, (a, b) => a + b) % _palette.length];
+
+  ({Color color, IconData icon}) _roleStyle(String role) => switch (role) {
+    'Head teacher' => (color: const Color(0xFF6A1B9A), icon: Icons.workspace_premium),
+    'Deputy head' => (color: const Color(0xFF3949AB), icon: Icons.military_tech),
+    'Staff' => (color: const Color(0xFFEF6C00), icon: Icons.badge_outlined),
+    _ => (color: const Color(0xFF1565C0), icon: Icons.school_outlined),
+  };
+
+  Widget _stat(String label, int n, IconData icon, String value) {
+    final on = _filter == value;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => setState(() => _filter = value),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: on ? Colors.white : Colors.white.withAlpha(40),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+                color: Colors.white.withAlpha(on ? 255 : 90), width: 1.2),
+          ),
+          child: Row(children: [
+            Icon(icon,
+                size: 26, color: on ? const Color(0xFF1565C0) : Colors.white),
+            const SizedBox(width: 10),
+            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('$n',
+                  style: TextStyle(
+                      fontSize: 22,
+                      height: 1.05,
+                      fontWeight: FontWeight.w800,
+                      color: on ? const Color(0xFF0D47A1) : Colors.white)),
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: on ? const Color(0xFF455A64) : Colors.white70)),
+            ]),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(String text, String? sub, Color c) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+    decoration: BoxDecoration(
+      color: c.withAlpha(24),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: c.withAlpha(70)),
+    ),
+    child: Row(mainAxisSize: MainAxisSize.min, children: [
+      Text(text,
+          style: TextStyle(
+              fontSize: 12.5, fontWeight: FontWeight.w700, color: c)),
+      if (sub != null && sub.isNotEmpty) ...[
+        const SizedBox(width: 6),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+              color: c.withAlpha(36), borderRadius: BorderRadius.circular(10)),
+          child: Text(sub,
+              style: TextStyle(
+                  fontSize: 11, fontWeight: FontWeight.w700, color: c)),
+        ),
+      ],
+    ]),
+  );
+
+  Widget _card(TeacherInfo t, double width) {
+    final cs = Theme.of(context).colorScheme;
+    final ac = _avatarColor(t.name);
+    final rs = _roleStyle(t.role);
+    final subjectChips = <Widget>[];
+    String fs(List<String> l) => l.map((f) {
+      final k = t.formClasses[f];
+      return k == null || k.isEmpty
+          ? f
+          : '$f (${k.map((c) => SectionInfo.code(f, c)).join(', ')})';
+    }).join(', ');
+    if (t.assignments.isNotEmpty) {
+      for (final sub in ExamService.subjects) {
+        final f = t.assignments[sub];
+        if (f != null && f.isNotEmpty) {
+          subjectChips.add(_chip(sub, fs(f), cs.primary));
+        }
+      }
+    } else {
+      for (final sub in t.subjects) {
+        subjectChips.add(_chip(sub, null, cs.primary));
+      }
+      for (final f in t.forms) {
+        subjectChips.add(_chip(f, null, const Color(0xFF00897B)));
+      }
+    }
+    final roleBadge = Container(
+      padding: const EdgeInsets.symmetric(
+          horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: rs.color.withAlpha(26),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(rs.icon, size: 14, color: rs.color),
+        const SizedBox(width: 4),
+        Text(t.role,
+            style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: rs.color)),
+      ]),
+    );
+    return SizedBox(
+      width: width,
+      child: Card(
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: cs.outlineVariant.withAlpha(140)),
+        ),
+        child: InkWell(
+          onTap: () => _edit(t),
+          child: IntrinsicHeight(
+            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Container(width: 5, color: ac), // colour edge
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 14, 6, 14),
+                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Container(
+                      width: 52,
+                      height: 52,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          colors: [ac, ac.withAlpha(190)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                      ),
+                      child: Text(t.initials,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800)),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(t.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 16.5, fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 4),
+                          // role + subject + form: one line
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [roleBadge, ...subjectChips],
+                          ),
+                          if (t.phone.isNotEmpty || t.email.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Row(children: [
+                                if (t.phone.isNotEmpty) ...[
+                                  const Icon(Icons.phone_outlined,
+                                      size: 15, color: Colors.black45),
+                                  const SizedBox(width: 5),
+                                  Text(t.phone,
+                                      style: const TextStyle(
+                                          fontSize: 13, color: Colors.black87)),
+                                ],
+                                if (t.phone.isNotEmpty && t.email.isNotEmpty)
+                                  const SizedBox(width: 14),
+                                if (t.email.isNotEmpty) ...[
+                                  const Icon(Icons.mail_outline,
+                                      size: 15, color: Colors.black45),
+                                  const SizedBox(width: 5),
+                                  Flexible(
+                                    child: Text(t.email,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 13, color: Colors.black87)),
+                                  ),
+                                ],
+                              ]),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Column(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton(
+                        tooltip: 'Edit',
+                        visualDensity: VisualDensity.compact,
+                        style: IconButton.styleFrom(
+                            backgroundColor: cs.primary.withAlpha(22)),
+                        icon: Icon(Icons.edit_outlined, size: 20, color: cs.primary),
+                        onPressed: () => _edit(t),
+                      ),
+                      const SizedBox(height: 6),
+                      IconButton(
+                        tooltip: 'Remove',
+                        visualDensity: VisualDensity.compact,
+                        style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFFC62828).withAlpha(22)),
+                        icon: const Icon(Icons.delete_outline,
+                            size: 20, color: Color(0xFFC62828)),
+                        onPressed: () => _remove(t),
+                      ),
+                    ]),
+                  ]),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -36644,123 +37957,105 @@ class _TeachersScreenState extends State<TeachersScreen> {
           return Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760),
-              child: Column(children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: TextField(
-                    controller: _search,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      hintText: 'Search name, subject or phone',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: _search.text.isEmpty
-                          ? null
-                          : IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () => setState(_search.clear),
+              constraints: const BoxConstraints(maxWidth: 1100),
+              child: LayoutBuilder(builder: (context, box) {
+                final cols = box.maxWidth >= 900 ? 2 : 1;
+                const gap = 12.0;
+                final cardW = (box.maxWidth - 32 - gap * (cols - 1)) / cols;
+                return ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+                  children: [
+                    // header with the three counters (they also filter)
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(22),
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF1565C0), Color(0xFF00897B)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                              color: const Color(0xFF1565C0).withAlpha(60),
+                              blurRadius: 14,
+                              offset: const Offset(0, 6)),
+                        ],
                       ),
-                      border: const OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-                  child: Row(children: [
-                    Wrap(spacing: 8, children: [
-                      for (final f in const ['All', 'Teaching', 'Staff'])
-                        ChoiceChip(
-                          label: Text(f),
-                          selected: _filter == f,
-                          onSelected: (_) => setState(() => _filter = f),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(4, 0, 4, 10),
+                          child: Text('Our team',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800)),
                         ),
-                    ]),
-                    const Spacer(),
-                    Text(
-                        '${all.length} total · $teachingN teaching · '
-                            '${all.length - teachingN} staff',
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.black54)),
-                  ]),
-                ),
-                Expanded(
-                  child: shown.isEmpty
-                      ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
+                        Row(children: [
+                          _stat('All', all.length, Icons.groups, 'All'),
+                          const SizedBox(width: 10),
+                          _stat('Teaching', teachingN, Icons.school, 'Teaching'),
+                          const SizedBox(width: 10),
+                          _stat('Staff', all.length - teachingN,
+                              Icons.badge, 'Staff'),
+                        ]),
+                      ]),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _search,
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        hintText: 'Search name, subject or phone',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _search.text.isEmpty
+                            ? null
+                            : IconButton(
+                          icon: const Icon(Icons.clear),
+                          onPressed: () => setState(_search.clear),
+                        ),
+                        filled: true,
+                        fillColor: cs.surfaceContainerHighest.withAlpha(120),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 14),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 12, 4, 10),
                       child: Text(
-                          all.isEmpty
-                              ? 'No teachers or staff yet. Tap Add.'
-                              : 'Nobody matches your search.',
-                          textAlign: TextAlign.center),
+                          '${shown.length} ${shown.length == 1 ? 'person' : 'people'}'
+                              '${_filter == 'All' ? '' : ' · $_filter'}',
+                          style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black54)),
                     ),
-                  )
-                      : ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
-                    itemCount: shown.length,
-                    itemBuilder: (context, i) {
-                      final t = shown[i];
-                      final info = [
-                        t.role,
-                        if (t.phone.isNotEmpty) t.phone,
-                        if (t.email.isNotEmpty) t.email,
-                      ].join(' · ');
-                      return Card(
-                        child: ListTile(
-                          onTap: () => _edit(t),
-                          isThreeLine:
-                          t.subjects.isNotEmpty || t.forms.isNotEmpty,
-                          leading: CircleAvatar(
-                            backgroundColor: cs.primaryContainer,
-                            child: Text(t.initials),
-                          ),
-                          title: Text(t.name),
-                          subtitle: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(info),
-                              if (t.subjects.isNotEmpty ||
-                                  t.forms.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: Text(
-                                    t.assignments.isNotEmpty
-                                        ? assignmentsText(t.assignments)
-                                        : [
-                                      if (t.subjects.isNotEmpty)
-                                        t.subjects.join(', '),
-                                      if (t.forms.isNotEmpty)
-                                        t.forms.join(', '),
-                                    ].join('  |  '),
-                                    style: TextStyle(
-                                        color: cs.primary,
-                                        fontWeight: FontWeight.w600),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: 'Edit',
-                                icon: const Icon(Icons.edit_outlined),
-                                onPressed: () => _edit(t),
-                              ),
-                              IconButton(
-                                tooltip: 'Remove',
-                                icon: const Icon(Icons.delete_outline),
-                                onPressed: () => _remove(t),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ]),
+                    if (shown.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Column(children: [
+                          Icon(Icons.person_search,
+                              size: 54, color: cs.outline),
+                          const SizedBox(height: 8),
+                          Text(
+                              all.isEmpty
+                                  ? 'No teachers or staff yet. Tap Add.'
+                                  : 'Nobody matches your search.',
+                              textAlign: TextAlign.center),
+                        ]),
+                      )
+                    else
+                      Wrap(
+                        spacing: gap,
+                        runSpacing: gap,
+                        children: [for (final t in shown) _card(t, cardW)],
+                      ),
+                  ],
+                );
+              }),
             ),
           );
         },
@@ -36782,6 +38077,8 @@ Firestore:
     match /teachers/{doc} { allow read, write: if request.auth != null; }
     match /users/{doc} { allow read, write: if request.auth != null; }
     match /attendance/{doc} { allow read, write: if request.auth != null; }
+    match /studentLeaves/{doc} { allow read, write: if request.auth != null; }
+    match /examLayouts/{doc} { allow read, write: if request.auth != null; }
     match /assignments/{doc} { allow read, write: if request.auth != null; }
     match /assignmentFiles/{doc} { allow read, write: if request.auth != null; }
     match /results/{doc} { allow read, write: if request.auth != null; } } }
