@@ -1,3 +1,4 @@
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File, Platform;
@@ -34082,159 +34083,159 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
       }
     }
     return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Wrap(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('Classes:', style: TextStyle(fontWeight: FontWeight.w700)),
+            FilterChip(
+              showCheckmark: true,
+              label: Text('All classes ${classes.length}'),
+              selected: _sel.isEmpty,
+              onSelected: (_) => setState(() {
+                _sel.clear();
+                _emptyBy = null;
+              }),
+            ),
+            for (final c in classes)
+              FilterChip(
+                showCheckmark: true,
+                label: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.circle, size: 10, color: col(c)),
+                  const SizedBox(width: 6),
+                  Text(c.isEmpty ? 'No class' : c),
+                ]),
+                selected: _sel.contains(c),
+                onSelected: (on) => setState(() {
+                  on ? _sel.add(c) : _sel.remove(c);
+                  _emptyBy = null;
+                }),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+                _sel.isEmpty
+                    ? 'All classes:'
+                    : _sel.length == 1
+                    ? '${_sel.first.isEmpty ? 'No class' : _sel.first}:'
+                    : '${_sel.length} classes:',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            if (_stuFilter != null)
+              InputChip(
+                avatar: const Icon(Icons.filter_alt, size: 16),
+                label: Text('Showing: ${_filterName(_stuFilter!)} '
+                    '${_loading ? '' : _shown.length}'),
+                onDeleted: () => setState(() => _stuFilter = null),
+              ),
+            if (_emptyBy != null)
+              InputChip(
+                avatar: const Icon(Icons.filter_alt, size: 16),
+                label: Text(_emptyBy == '*'
+                    ? 'Students with empty boxes: ${_shown.length}'
+                    : 'Empty $_emptyBy: ${_shown.length} students'),
+                onDeleted: () => setState(() => _emptyBy = null),
+              ),
+            InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => setState(() => _emptyOpen = !_emptyOpen),
+              child: Container(
+                padding:
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFDECEA),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: const Color(0xFFC62828)),
+                ),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.edit_off,
+                      size: 14, color: Color(0xFFC62828)),
+                  const SizedBox(width: 4),
+                  Text('Empty marks $emptyMarks',
+                      style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFC62828))),
+                  Icon(
+                      _emptyOpen ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                      color: const Color(0xFFC62828)),
+                ]),
+              ),
+            ),
+          ],
+        ),
+        if (_emptyOpen) ...[
+          const SizedBox(height: 8),
+          // empty boxes by subject, and the total of all empty boxes
+          Wrap(
             spacing: 8,
-            runSpacing: 4,
+            runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-            const Text('Classes:', style: TextStyle(fontWeight: FontWeight.w700)),
-        FilterChip(
-          showCheckmark: true,
-          label: Text('All classes ${classes.length}'),
-          selected: _sel.isEmpty,
-          onSelected: (_) => setState(() {
-            _sel.clear();
-            _emptyBy = null;
-          }),
-        ),
-        for (final c in classes)
-    FilterChip(
-      showCheckmark: true,
-      label: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(Icons.circle, size: 10, color: col(c)),
-        const SizedBox(width: 6),
-        Text(c.isEmpty ? 'No class' : c),
+              const Text('Empty by subject:',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              for (final sub in _subjects)
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () => _showEmptyStudents(sub),
+                  child: Container(
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: (emptyBySubject[sub] ?? 0) > 0
+                          ? const Color(0xFFFDECEA)
+                          : const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                          width: _emptyBy == sub ? 3 : 1,
+                          color: (emptyBySubject[sub] ?? 0) > 0
+                              ? const Color(0xFFC62828)
+                              : const Color(0xFF2E7D32)),
+                    ),
+                    child: Text('$sub ${emptyBySubject[sub] ?? 0}',
+                        style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: (emptyBySubject[sub] ?? 0) > 0
+                                ? const Color(0xFFC62828)
+                                : const Color(0xFF2E7D32))),
+                  ),
+                ),
+              InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => _showEmptyStudents('*'),
+                child: Container(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFC62828),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                        width: _emptyBy == '*' ? 3 : 1,
+                        color: const Color(0xFF7F0000)),
+                  ),
+                  child: Text('Total empty boxes $emptyMarks',
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white)),
+                ),
+              ),
+            ],
+          ),
+        ],
       ]),
-      selected: _sel.contains(c),
-      onSelected: (on) => setState(() {
-        on ? _sel.add(c) : _sel.remove(c);
-        _emptyBy = null;
-      }),),
-    ),
-    ],
-    ),
-    const SizedBox(height: 8),
-    Wrap(
-    spacing: 8,
-    runSpacing: 4,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-    Text(
-    _sel.isEmpty
-    ? 'All classes:'
-        : _sel.length == 1
-    ? '${_sel.first.isEmpty ? 'No class' : _sel.first}:'
-        : '${_sel.length} classes:',
-    style: const TextStyle(fontWeight: FontWeight.w700)),
-    if (_stuFilter != null)
-    InputChip(
-    avatar: const Icon(Icons.filter_alt, size: 16),
-    label: Text('Showing: ${_filterName(_stuFilter!)} '
-    '${_loading ? '' : _shown.length}'),
-    onDeleted: () => setState(() => _stuFilter = null),
-    ),
-    if (_emptyBy != null)
-    InputChip(
-    avatar: const Icon(Icons.filter_alt, size: 16),
-    label: Text(_emptyBy == '*'
-    ? 'Students with empty boxes: ${_shown.length}'
-        : 'Empty $_emptyBy: ${_shown.length} students'),
-    onDeleted: () => setState(() => _emptyBy = null),
-    ),
-    InkWell(
-    borderRadius: BorderRadius.circular(20),
-    onTap: () => setState(() => _emptyOpen = !_emptyOpen),
-    child: Container(
-    padding:
-    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-    decoration: BoxDecoration(
-    color: const Color(0xFFFDECEA),
-    borderRadius: BorderRadius.circular(20),
-    border: Border.all(color: const Color(0xFFC62828)),
-    ),
-    child: Row(mainAxisSize: MainAxisSize.min, children: [
-    const Icon(Icons.edit_off,
-    size: 14, color: Color(0xFFC62828)),
-    const SizedBox(width: 4),
-    Text('Empty marks $emptyMarks',
-    style: const TextStyle(
-    fontSize: 13,
-    fontWeight: FontWeight.w700,
-    color: Color(0xFFC62828))),
-    Icon(
-    _emptyOpen ? Icons.expand_less : Icons.expand_more,
-    size: 18,
-    color: const Color(0xFFC62828)),
-    ]),
-    ),
-    ),
-    ],
-    ),
-    if (_emptyOpen) ...[
-    const SizedBox(height: 8),
-    // empty boxes by subject, and the total of all empty boxes
-    Wrap(
-    spacing: 8,
-    runSpacing: 6,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-    const Text('Empty by subject:',
-    style: TextStyle(fontWeight: FontWeight.w700)),
-    for (final sub in _subjects)
-    InkWell(
-    borderRadius: BorderRadius.circular(16),
-    onTap: () => _showEmptyStudents(sub),
-    child: Container(
-    padding:
-    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-    decoration: BoxDecoration(
-    color: (emptyBySubject[sub] ?? 0) > 0
-    ? const Color(0xFFFDECEA)
-        : const Color(0xFFE8F5E9),
-    borderRadius: BorderRadius.circular(16),
-    border: Border.all(
-    width: _emptyBy == sub ? 3 : 1,
-    color: (emptyBySubject[sub] ?? 0) > 0
-    ? const Color(0xFFC62828)
-        : const Color(0xFF2E7D32)),
-    ),
-    child: Text('$sub ${emptyBySubject[sub] ?? 0}',
-    style: TextStyle(
-    fontSize: 12.5,
-    fontWeight: FontWeight.w700,
-    color: (emptyBySubject[sub] ?? 0) > 0
-    ? const Color(0xFFC62828)
-        : const Color(0xFF2E7D32))),
-    ),
-    ),
-    InkWell(
-    borderRadius: BorderRadius.circular(16),
-    onTap: () => _showEmptyStudents('*'),
-    child: Container(
-    padding:
-    const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-    decoration: BoxDecoration(
-    color: const Color(0xFFC62828),
-    borderRadius: BorderRadius.circular(16),
-    border: Border.all(
-    width: _emptyBy == '*' ? 3 : 1,
-    color: const Color(0xFF7F0000)),
-    ),
-    child: Text('Total empty boxes $emptyMarks',
-    style: const TextStyle(
-    fontSize: 12.5,
-    fontWeight: FontWeight.w800,
-    color: Colors.white)),
-    ),
-    ),
-    ],
-    ),
-    ],
-    ]),
     );
-    }
+  }
 
   void _onSettings() {
     if (mounted) setState(() {});
