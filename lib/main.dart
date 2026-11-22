@@ -8637,6 +8637,7 @@ class AppPages {
   static const teachers = 'teachers';
   static const finance = 'finance';
   static const discipline = 'discipline';
+  static const academic = 'academic';
   static const settings = 'settings';
 
   static const all = [
@@ -8651,6 +8652,7 @@ class AppPages {
     teachers,
     finance,
     discipline,
+    academic,
     settings,
   ];
   static const labels = {
@@ -8665,6 +8667,7 @@ class AppPages {
     teachers: 'Teachers',
     finance: 'Finance',
     discipline: 'Discipline',
+    academic: 'Academic',
     settings: 'Settings',
   };
 }
@@ -9536,7 +9539,7 @@ class HomeScreen extends StatelessWidget {
     _HomeItem(
       page: AppPages.daily,
       title: 'Daily attendance',
-      subtitle: 'Shift A and Shift B attendance, Monday to Friday',
+      subtitle: 'Shift A and Shift B attendance',
       icon: Icons.how_to_reg,
       color: const Color(0xFF16A085),
       builder: (_) => const DailyAttendanceScreen(),
@@ -9580,6 +9583,14 @@ class HomeScreen extends StatelessWidget {
       icon: Icons.gavel,
       color: const Color(0xFFC0392B),
       builder: (_) => const DisciplineScreen(),
+    ),
+    _HomeItem(
+      page: AppPages.academic,
+      title: 'Academic',
+      subtitle: 'Scheme of work and Lesson plan generators',
+      icon: Icons.auto_stories,
+      color: const Color(0xFF6A1B9A),
+      builder: (_) => const AcademicScreen(),
     ),
     _HomeItem(
       page: AppPages.settings,
@@ -12004,6 +12015,7 @@ class AppSettings {
       AppPages.attendance,
       AppPages.result,
       AppPages.discipline,
+      AppPages.academic,
     ],
     this.studentAccess = const [AppPages.result],
     this.affairsAccess = const [
@@ -23969,6 +23981,157 @@ class _DrTable {
 /// as PDF (also used for Print), Excel or Word.
 ///  - period of ONE day: a row per student with Present / Absent for each shift
 ///  - longer period: a row per student with Present, Absent, Sessions and %
+/// Reasons a teacher / monitor can give for a student in the daily register.
+const Map<String, String> kAttendanceReasons = {
+  'sick': 'Sick',
+  'late': 'Late',
+  'dismissed': 'Dismissed',
+  'other': 'Other',
+};
+
+/// "Sick" or "Sick: fever" from a saved reason {type, note} ('' = none).
+String attendanceReasonText(Object? r) {
+  if (r is! Map) return '';
+  final t = kAttendanceReasons['${r['type'] ?? ''}'] ?? '';
+  final n = '${r['note'] ?? ''}'.trim();
+  if (t.isEmpty) return n;
+  return n.isEmpty ? t : '$t: $n';
+}
+
+String _drPct(int p, int n) =>
+    n == 0 ? '-' : '${(p * 100 / n).toStringAsFixed(1)}%';
+
+/// One class in the report analysis.
+class _DrClassRow {
+  final SectionInfo cls;
+  int students = 0, regA = 0, regB = 0, present = 0, absent = 0, leave = 0;
+  final Map<String, int> takers = {}; // who saved the registers -> how many
+  final Set<String> absentIds = {}; // students absent at least once
+  final Map<String, _DrAbsent> absentBy = {}; // every absent student of the class
+  _DrClassRow(this.cls);
+  int get registers => regA + regB;
+  String get pct => _drPct(present, present + absent);
+  String get takenBy => takers.entries
+      .map((e) => takers.length > 1 ? '${e.key} (${e.value})' : e.key)
+      .join(', ');
+}
+
+/// A student and how many times he / she was absent in the period.
+class _DrAbsent {
+  final String name, cls;
+  int count = 0;
+  final Set<String> why = {};
+  _DrAbsent(this.name, this.cls);
+}
+
+/// One day of the period.
+class _DrDay {
+  final String date;
+  int regs = 0, present = 0, absent = 0, leave = 0;
+  _DrDay(this.date);
+}
+
+/// The analysis of the daily registers of a period (shown on the Report
+/// page and written at the start of the downloaded report).
+class _DrAnalysis {
+  final DateTime from, to;
+  final String shift; // '' = both shifts
+  final List<_DrClassRow> rows;
+  final List<_DrAbsent> topAbsent;
+  final Map<String, List<int>> reasons; // reason -> [absent, present]
+  final List<_DrDay> days;
+  _DrAnalysis(this.from, this.to, this.shift, this.rows, this.topAbsent,
+      this.reasons, this.days);
+
+  bool get single => from == to;
+
+  /// EVERY student absent at least once, grouped by class:
+  /// [Class, Student name, Times absent, Reasons].
+  List<List<String>> get absentRows {
+    final out = <List<String>>[];
+    for (final r in rows) {
+      final l = r.absentBy.values.toList()
+        ..sort((a, b) {
+          final c = b.count.compareTo(a.count);
+          return c != 0
+              ? c
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        });
+      for (final s in l) {
+        out.add([
+          r.cls.label,
+          s.name,
+          '${s.count}',
+          s.why.isEmpty ? '-' : s.why.join(', ')
+        ]);
+      }
+    }
+    return out;
+  }
+
+  int _sum(int Function(_DrClassRow) f) => rows.fold(0, (t, r) => t + f(r));
+  int get students => _sum((r) => r.students);
+  int get regA => _sum((r) => r.regA);
+  int get regB => _sum((r) => r.regB);
+  int get registers => regA + regB;
+  int get present => _sum((r) => r.present);
+  int get absent => _sum((r) => r.absent);
+  int get leave => _sum((r) => r.leave);
+  int get absentStudents => _sum((r) => r.absentIds.length);
+  String get pct => _drPct(present, present + absent);
+  int get classesTaken => rows.where((r) => r.registers > 0).length;
+
+  Map<String, int> get takers {
+    final m = <String, int>{};
+    for (final r in rows) {
+      for (final e in r.takers.entries) {
+        m[e.key] = (m[e.key] ?? 0) + e.value;
+      }
+    }
+    return m;
+  }
+
+  /// Shifts a class still has to take (one day) or all shifts when the
+  /// class took nothing in a longer period.
+  List<String> _missing(_DrClassRow r) {
+    final exp = shift.isEmpty ? ['am', 'pm'] : [shift];
+    if (single) {
+      return [
+        for (final sh in exp)
+          if ((sh == 'am' ? r.regA : r.regB) == 0)
+            DailyAttendanceReport._shiftName[sh]!
+      ];
+    }
+    return r.registers == 0
+        ? [for (final sh in exp) DailyAttendanceReport._shiftName[sh]!]
+        : <String>[];
+  }
+
+  bool isPending(_DrClassRow r) => _missing(r).isNotEmpty;
+  List<String> get pending => [
+    for (final r in rows)
+      if (isPending(r)) '${r.cls.label} (${_missing(r).join(' + ')})'
+  ];
+
+  /// "Taken" / "Not taken" for one day, the number of registers otherwise.
+  String shiftCell(_DrClassRow r, String sh) {
+    if (shift.isNotEmpty && shift != sh) return '-';
+    final n = sh == 'am' ? r.regA : r.regB;
+    return single ? (n > 0 ? 'Taken' : 'Not taken') : '$n';
+  }
+}
+
+/// Who saved a daily register: "Name, 22 Nov 08:15" ('' = not known).
+String attendanceTakenBy(Map<String, dynamic> r) {
+  final n = '${r['byName'] ?? ''}'.trim();
+  if (n.isEmpty) return '';
+  final t = r['updatedAt'];
+  if (t is Timestamp) {
+    return '$n, ${DateFormat('d MMM HH:mm').format(t.toDate())}';
+  }
+  return n;
+}
+
 class DailyAttendanceReport {
   static const _shiftName = {'am': 'Shift A', 'pm': 'Shift B'};
   static final _day = DateFormat('d MMM yyyy');
@@ -23987,7 +24150,7 @@ class DailyAttendanceReport {
   static Future<List<_DrTable>> tables({
     required DateTime from,
     required DateTime to,
-    required String classId, // '' = every class
+    required Set<String> classIds, // empty = every class
     required String shift, // '' = both shifts
     String status = '', // '' = everybody, 'a' = absent at least once, 'p' = never absent
     required QuerySnapshot<Map<String, dynamic>> secs,
@@ -24029,7 +24192,7 @@ class DailyAttendanceReport {
     final all = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
     final classes = [
       for (final c in all)
-        if (!c.isSub && (classId.isEmpty || c.id == classId)) c
+        if (!c.isSub && (classIds.isEmpty || classIds.contains(c.id))) c
     ]..sort((a, b) {
       final f = a.form.compareTo(b.form);
       return f != 0 ? f : a.name.compareTo(b.name);
@@ -24130,6 +24293,21 @@ class DailyAttendanceReport {
         final bySession = {
           for (final r in mine) '${r['session']}': marksOf(r),
         };
+        final reasonBy = {
+          for (final r in mine)
+            '${r['session']}': r['reasons'] is Map
+                ? Map<String, dynamic>.from(r['reasons'] as Map)
+                : <String, dynamic>{},
+        };
+        // "Absent", or "Absent (Sick: fever)" when a reason was given
+        String cell(String sh, String sid) {
+          final v = bySession[sh]?[sid];
+          if (v == null) return '-';
+          final base = v == 'a' ? 'Absent' : (v == 'l' ? 'Leave' : 'Present');
+          final why = v == 'l' ? '' : attendanceReasonText(reasonBy[sh]?[sid]);
+          return why.isEmpty ? base : '$base ($why)';
+        }
+
         final rows = <List<String>>[];
         for (final s in students) {
           var pr = 0, ab = 0;
@@ -24148,12 +24326,7 @@ class DailyAttendanceReport {
             s['name']!,
             s['no']!.isEmpty ? '-' : s['no']!,
             s['phone']!.isEmpty ? '-' : s['phone']!,
-            for (final sh in shifts)
-              bySession[sh] == null || bySession[sh]![s['id']] == null
-                  ? '-'
-                  : (bySession[sh]![s['id']] == 'a'
-                  ? 'Absent'
-                  : (bySession[sh]![s['id']] == 'l' ? 'Leave' : 'Present')),
+            for (final sh in shifts) cell(sh, s['id']!),
           ]);
         }
         if (rows.isEmpty) continue;
@@ -24167,8 +24340,13 @@ class DailyAttendanceReport {
             final lv = students.where((s) => m[s['id']] == 'l').length;
             final pr =
                 students.where((s) => m[s['id']] != null).length - ab - lv;
+            final who = [
+              for (final r in mine)
+                if (r['session'] == sh) attendanceTakenBy(r)
+            ].where((x) => x.isNotEmpty).join(', ');
             notes.add('${_shiftName[sh]}: Present $pr, Absent $ab'
-                '${lv > 0 ? ', Leave $lv' : ''}');
+                '${lv > 0 ? ', Leave $lv' : ''}'
+                '${who.isEmpty ? '' : ' - taken by $who'}');
           }
         }
         if (status.isNotEmpty) {
@@ -24206,9 +24384,11 @@ class DailyAttendanceReport {
             }
             if (v == 'a') {
               ab++;
-              absentOn
-                  .putIfAbsent('${r['date']}', () => [])
-                  .add(r['session'] == 'pm' ? 'B' : 'A');
+              final rs = r['reasons'];
+              final why = rs is Map ? attendanceReasonText(rs[s['id']]) : '';
+              absentOn.putIfAbsent('${r['date']}', () => []).add(
+                  '${r['session'] == 'pm' ? 'B' : 'A'}'
+                      '${why.isEmpty ? '' : ' - $why'}');
             } else {
               pr++;
             }
@@ -24236,6 +24416,11 @@ class DailyAttendanceReport {
         if (rows.isEmpty) continue;
         final a = mine.where((r) => r['session'] == 'am').length;
         final b = mine.where((r) => r['session'] == 'pm').length;
+        final whoCount = <String, int>{};
+        for (final r in mine) {
+          final w = '${r['byName'] ?? ''}'.trim();
+          if (w.isNotEmpty) whoCount[w] = (whoCount[w] ?? 0) + 1;
+        }
         out.add(_DrTable(
           title: '${cls.form} - ${cls.label}',
           headers: const [
@@ -24255,6 +24440,8 @@ class DailyAttendanceReport {
           text: const {1, 2, 3, 8},
           notes: [
             'Registers taken: ${mine.length} (Shift A: $a, Shift B: $b)',
+            if (whoCount.isNotEmpty)
+              'Taken by: ${whoCount.entries.map((e) => '${e.key} (${e.value})').join(', ')}',
             'Class attendance: ${pct(tp, tn)}',
             if (status.isNotEmpty)
               'Shown: ${rows.length} of ${students.length} students '
@@ -24267,6 +24454,319 @@ class DailyAttendanceReport {
       throw Exception(status.isEmpty
           ? 'No attendance was taken in this period.'
           : 'No student matches this filter in this period.');
+    }
+    return out;
+  }
+
+  /// Counts the saved registers of the period: per class, per student, per
+  /// day and per reason. A class that took nothing is listed too.
+  static Future<_DrAnalysis> analysis({
+    required DateTime from,
+    required DateTime to,
+    required Set<String> classIds, // empty = every class
+    required String shift, // '' = both shifts
+    required QuerySnapshot<Map<String, dynamic>> secs,
+    required QuerySnapshot<Map<String, dynamic>> stus,
+  }) async {
+    if (teacherScope.value.scoped) {
+      throw Exception('Only an administrator can create the report.');
+    }
+    final key = DateFormat('yyyy-MM-dd');
+    final leaves = <Map<String, String>>[];
+    try {
+      final lq =
+      await FirebaseFirestore.instance.collection('studentLeaves').get();
+      for (final d in lq.docs) {
+        final m = d.data();
+        leaves.add({
+          'studentId': '${m['studentId'] ?? ''}',
+          'from': '${m['from'] ?? ''}',
+          'to': '${m['to'] ?? ''}',
+        });
+      }
+    } catch (_) {}
+    bool onLeave(String sid, String date) => leaves.any((l) =>
+    l['studentId'] == sid &&
+        l['from']!.compareTo(date) <= 0 &&
+        l['to']!.compareTo(date) >= 0);
+    final snap = await FirebaseFirestore.instance
+        .collection('dailyAttendance')
+        .where('date', isGreaterThanOrEqualTo: key.format(from))
+        .where('date', isLessThanOrEqualTo: key.format(to))
+        .get();
+    final regs = [
+      for (final d in snap.docs)
+        if (shift.isEmpty || d.data()['session'] == shift) d.data()
+    ];
+    final all = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
+    final classes = [
+      for (final c in all)
+        if (!c.isSub && (classIds.isEmpty || classIds.contains(c.id))) c
+    ]..sort((a, b) {
+      final f = a.form.compareTo(b.form);
+      return f != 0 ? f : a.name.compareTo(b.name);
+    });
+    final bySec = <String, List<MapEntry<String, String>>>{};
+    for (final d in stus.docs) {
+      final m = d.data();
+      bySec
+          .putIfAbsent('${m['sectionId'] ?? ''}', () => [])
+          .add(MapEntry(d.id, '${m['name'] ?? ''}'.trim()));
+    }
+    final rows = <_DrClassRow>[];
+    final reasons = <String, List<int>>{};
+    final absentBy = <String, _DrAbsent>{};
+    final days = <String, _DrDay>{};
+    for (final cls in classes) {
+      final row = _DrClassRow(cls);
+      final subIds = {
+        for (final c in all)
+          if (c.isSub &&
+              c.form == cls.form &&
+              c.classKey == cls.name.toUpperCase())
+            c.id
+      };
+      final inClass = bySec[cls.id] ?? const <MapEntry<String, String>>[];
+      final names = {for (final e in inClass) e.value.toLowerCase()};
+      // the class + the students that exist only in a divided section
+      final students = <MapEntry<String, String>>[
+        ...inClass,
+        for (final sid in subIds)
+          for (final e in bySec[sid] ?? const <MapEntry<String, String>>[])
+            if (!names.contains(e.value.toLowerCase())) e
+      ];
+      row.students = students.length;
+      for (final r in regs) {
+        if (r['sectionId'] != cls.id) continue;
+        if ('${r['session']}' == 'pm') {
+          row.regB++;
+        } else {
+          row.regA++;
+        }
+        final who = '${r['byName'] ?? ''}'.trim();
+        if (who.isNotEmpty) row.takers[who] = (row.takers[who] ?? 0) + 1;
+        final date = '${r['date']}';
+        final day = days.putIfAbsent(date, () => _DrDay(date));
+        day.regs++;
+        final marks = r['marks'] is Map ? r['marks'] as Map : const {};
+        final why = r['reasons'] is Map ? r['reasons'] as Map : const {};
+        for (final s in students) {
+          var v = marks[s.key];
+          if (v == null) continue;
+          if (onLeave(s.key, date)) v = 'l';
+          final rs = why[s.key];
+          final label =
+              kAttendanceReasons['${rs is Map ? (rs['type'] ?? '') : ''}'] ?? '';
+          if (v == 'l') {
+            row.leave++;
+            day.leave++;
+          } else if (v == 'a') {
+            row.absent++;
+            day.absent++;
+            row.absentIds.add(s.key);
+            final ab =
+            absentBy.putIfAbsent(s.key, () => _DrAbsent(s.value, cls.label));
+            ab.count++;
+            row.absentBy[s.key] = ab;
+            if (label.isNotEmpty) ab.why.add(label);
+            reasons.putIfAbsent(label.isEmpty ? 'No reason' : label,
+                    () => [0, 0])[0]++;
+          } else {
+            row.present++;
+            day.present++;
+            if (label.isNotEmpty) {
+              reasons.putIfAbsent(label, () => [0, 0])[1]++;
+            }
+          }
+        }
+      }
+      rows.add(row);
+    }
+    final top = absentBy.values.toList()
+      ..sort((a, b) {
+        final c = b.count.compareTo(a.count);
+        return c != 0 ? c : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+    final byReason = reasons.entries.toList()
+      ..sort((a, b) => b.value[0].compareTo(a.value[0]));
+    final dayList = days.values.toList()
+      ..sort((a, b) => a.date.compareTo(b.date));
+    return _DrAnalysis(from, to, shift, rows, top.take(25).toList(),
+        {for (final e in byReason) e.key: e.value}, dayList);
+  }
+
+  /// The analysis as report tables (they come first in the download).
+  static List<_DrTable> analysisTables(_DrAnalysis a) {
+    final out = <_DrTable>[];
+    final taken = a.takers.entries.map((e) => '${e.key} (${e.value})').join(', ');
+    out.add(_DrTable(
+      title: 'Summary by class',
+      headers: const [
+        'Class',
+        'Students',
+        'Shift A',
+        'Shift B',
+        'Taken by',
+        'Present',
+        'Absent',
+        'Leave',
+        'Attendance',
+        'Absent students'
+      ],
+      rows: [
+        for (final r in a.rows)
+          [
+            r.cls.label,
+            '${r.students}',
+            a.shiftCell(r, 'am'),
+            a.shiftCell(r, 'pm'),
+            r.takenBy.isEmpty ? '-' : r.takenBy,
+            '${r.present}',
+            '${r.absent}',
+            '${r.leave}',
+            r.pct,
+            '${r.absentIds.length}',
+          ],
+        [
+          'TOTAL',
+          '${a.students}',
+          a.single
+              ? '${a.rows.where((r) => r.regA > 0).length}/${a.rows.length}'
+              : '${a.regA}',
+          a.single
+              ? '${a.rows.where((r) => r.regB > 0).length}/${a.rows.length}'
+              : '${a.regB}',
+          '-',
+          '${a.present}',
+          '${a.absent}',
+          '${a.leave}',
+          a.pct,
+          '${a.absentStudents}',
+        ],
+      ],
+      weights: const [1.0, 1.1, 1.2, 1.2, 3.0, 1.0, 1.0, 0.9, 1.2, 1.3],
+      left: const {0, 4},
+      text: const {0, 2, 3, 4, 8},
+      notes: [
+        'Classes that took the attendance: ${a.classesTaken} of ${a.rows.length}'
+            '   |   Registers: ${a.registers} (Shift A: ${a.regA}, Shift B: ${a.regB})',
+        'General total: Present ${a.present}, Absent ${a.absent}, '
+            'Leave ${a.leave}, Attendance ${a.pct}',
+        'Students absent at least once: ${a.absentStudents}',
+        if (taken.isNotEmpty) 'Taken by: $taken',
+        if (a.pending.isNotEmpty) 'Not taken: ${a.pending.join(', ')}',
+      ],
+    ));
+    if (a.absentRows.isNotEmpty) {
+      out.add(_DrTable(
+        title: 'Absent students by class',
+        headers: const ['Class', 'Student name', 'Times absent', 'Reasons'],
+        rows: a.absentRows,
+        weights: const [1.0, 3.6, 1.2, 2.6],
+        left: const {0, 1, 3},
+        text: const {0, 1, 3},
+        notes: [
+          '${a.absentRows.length} student(s) absent at least once; '
+              'total absences: ${a.absent}.'
+        ],
+      ));
+    }
+    if (a.pending.isNotEmpty) {
+      out.add(_DrTable(
+        title: 'Classes without attendance',
+        headers: const ['No.', 'Class', 'Not taken'],
+        rows: [
+          for (var i = 0; i < a.pending.length; i++)
+            [
+              '${i + 1}',
+              a.pending[i].split(' (').first,
+              a.pending[i].contains(' (')
+                  ? a.pending[i].substring(a.pending[i].indexOf('(') + 1,
+                  a.pending[i].length - 1)
+                  : '-',
+            ]
+        ],
+        weights: const [0.8, 1.5, 3],
+        left: const {1, 2},
+        text: const {1, 2},
+        notes: ['${a.pending.length} class(es) did not take the attendance.'],
+      ));
+    }
+    if (a.reasons.isNotEmpty) {
+      var ta = 0, tp = 0;
+      for (final v in a.reasons.values) {
+        ta += v[0];
+        tp += v[1];
+      }
+      out.add(_DrTable(
+        title: 'Absence reasons',
+        headers: const ['Reason', 'Absent', 'Present'],
+        rows: [
+          for (final e in a.reasons.entries)
+            [e.key, '${e.value[0]}', '${e.value[1]}'],
+          ['TOTAL', '$ta', '$tp'],
+        ],
+        weights: const [3, 1.2, 1.2],
+        left: const {0},
+        text: const {0},
+        notes: const [
+          'Present: students who came but were late / dismissed (reason given).'
+        ],
+      ));
+    }
+    if (!a.single && a.days.isNotEmpty) {
+      out.add(_DrTable(
+        title: 'Absent by day',
+        headers: const [
+          'Date',
+          'Registers',
+          'Present',
+          'Absent',
+          'Leave',
+          'Attendance'
+        ],
+        rows: [
+          for (final d in a.days)
+            [
+              DateFormat('EEE d MMM yyyy')
+                  .format(DateTime.tryParse(d.date) ?? a.from),
+              '${d.regs}',
+              '${d.present}',
+              '${d.absent}',
+              '${d.leave}',
+              _drPct(d.present, d.present + d.absent),
+            ]
+        ],
+        weights: const [2.4, 1.2, 1.2, 1.2, 1.0, 1.4],
+        left: const {0},
+        text: const {0, 5},
+      ));
+    }
+    if (a.topAbsent.isNotEmpty) {
+      out.add(_DrTable(
+        title: 'Most absent students',
+        headers: const [
+          'No.',
+          'Student name',
+          'Class',
+          'Times absent',
+          'Reasons'
+        ],
+        rows: [
+          for (var i = 0; i < a.topAbsent.length; i++)
+            [
+              '${i + 1}',
+              a.topAbsent[i].name,
+              a.topAbsent[i].cls,
+              '${a.topAbsent[i].count}',
+              a.topAbsent[i].why.isEmpty ? '-' : a.topAbsent[i].why.join(', '),
+            ]
+        ],
+        weights: const [0.7, 3.6, 1.1, 1.4, 3],
+        left: const {1, 4},
+        text: const {1, 2, 4},
+        notes: ['Top ${a.topAbsent.length} students by number of absences.'],
+      ));
     }
     return out;
   }
@@ -24675,7 +25175,7 @@ class DailyAttendanceReport {
 
 // ======================= DAILY (REGULAR) ATTENDANCE =======================
 /// Regular school attendance, taken for two shifts (Shift A / Shift B),
-/// Monday to Friday. It is separate from the exam attendance above.
+/// every school day. It is separate from the exam attendance above.
 ///   dailyAttendance/{classId}_{yyyy-MM-dd}_{am|pm}   (am = Shift A, pm = Shift B)
 ///     sectionId, date, session, marks {studentId: p|a|l|e},
 ///     byUid, byName, updatedAt
@@ -24921,8 +25421,11 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
 
   // ---- report (admin) ----
   DateTime _rFrom = _monday(DateTime.now());
-  DateTime _rTo = _lastWeekday(DateTime.now());
-  String _rClass = ''; // '' = every class
+  DateTime _rTo = _today();
+  Set<String> _rClasses = {}; // empty = every class
+  String _view = 'entry'; // 'entry' (take attendance) | 'report' (analysis)
+  Future<_DrAnalysis>? _anFuture;
+  bool _rDetail = true; // the download also lists the students of each class
   String _rShift = ''; // '' = Shift A + Shift B
   String _rStatus = ''; // '' = all students, 'a' = absent, 'p' = never absent
   String _show = 'all'; // list filter: all | p (present) | a (absent)
@@ -25065,24 +25568,28 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
   }
 
   QuerySnapshot<Map<String, dynamic>>? _secsSnap, _stusSnap;
-  late DateTime _date = _lastWeekday(DateTime.now());
+  // always opens on the current date (any day of the week)
+  late DateTime _date = _today();
   // 'am' = Shift A, 'pm' = Shift B (the codes are kept so saved registers
   // stay valid)
   String _session = 'am';
   // studentId -> 'a' (absent). Everybody else counts as present (ticked).
   Map<String, String> _marks = {};
+  // studentId -> {type: sick|late|dismissed|other, note: free text}
+  Map<String, Map<String, String>> _reasons = {};
+  // who saved the shown register, and when ('' / null = not saved yet)
+  String _byName = '';
+  DateTime? _savedAt;
+  static const _reasonColor = Color(0xFFE65100);
   List<String> _current = const []; // ids of the students shown
   bool _exists = false; // a register is already saved for this day / session
   String _loadedKey = '';
   bool _loading = false, _saving = false, _dirty = false;
   String? _error;
 
-  static DateTime _lastWeekday(DateTime d) {
-    var x = DateTime(d.year, d.month, d.day);
-    while (x.weekday > DateTime.friday) {
-      x = x.subtract(const Duration(days: 1));
-    }
-    return x;
+  static DateTime _today() {
+    final d = DateTime.now();
+    return DateTime(d.year, d.month, d.day);
   }
 
   static DateTime _monday(DateTime d) {
@@ -25106,13 +25613,29 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       _dirty = false;
       _exists = false;
       _marks = {};
+      _reasons = {};
+      _byName = '';
+      _savedAt = null;
       _loadedKey = key;
     });
     try {
       final d = await _db.collection('dailyAttendance').doc(key).get();
       if (!mounted || _loadedKey != key) return;
       final m = d.data()?['marks'];
+      final rs = d.data()?['reasons'];
+      final up = d.data()?['updatedAt'];
       setState(() {
+        _byName = '${d.data()?['byName'] ?? ''}'.trim();
+        _savedAt = up is Timestamp ? up.toDate() : null;
+        _reasons = {
+          if (rs is Map)
+            for (final e in rs.entries)
+              if (e.value is Map)
+                '${e.key}': {
+                  'type': '${(e.value as Map)['type'] ?? ''}',
+                  'note': '${(e.value as Map)['note'] ?? ''}',
+                }
+        };
         _exists = d.exists;
         _marks = {
           if (m is Map)
@@ -25130,6 +25653,83 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     }
   }
 
+  /// Gives (or removes) a reason for one student: sick, late, dismissed...
+  Future<void> _reasonDialog(Map<String, String> stu) async {
+    final sid = stu['id']!;
+    var type = _reasons[sid]?['type'] ?? '';
+    final note = TextEditingController(text: _reasons[sid]?['note'] ?? '');
+    final had = _reasons[sid] != null;
+    const icons = {
+      'sick': Icons.healing,
+      'late': Icons.schedule,
+      'dismissed': Icons.logout,
+      'other': Icons.more_horiz,
+    };
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: Text(stu['name'] ?? 'Reason'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Reason',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 8),
+                Wrap(spacing: 8, runSpacing: 8, children: [
+                  for (final e in kAttendanceReasons.entries)
+                    ChoiceChip(
+                      avatar: Icon(icons[e.key], size: 18),
+                      label: Text(e.value),
+                      selected: type == e.key,
+                      onSelected: (_) => setD(() => type = e.key),
+                    ),
+                ]),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: note,
+                  maxLength: 80,
+                  decoration: const InputDecoration(
+                    labelText: 'Note (optional)',
+                    hintText: 'e.g. fever, came at 8:30, sent home at 10',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            if (had)
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'clear'),
+                  child: const Text('Remove')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: type.isEmpty ? null : () => Navigator.pop(ctx, 'save'),
+                child: const Text('Save')),
+          ],
+        ),
+      ),
+    );
+    final text = note.text.trim();
+    note.dispose();
+    if (res == null || !mounted) return;
+    setState(() {
+      if (res == 'save') {
+        _reasons[sid] = {'type': type, 'note': text};
+      } else {
+        _reasons.remove(sid);
+      }
+      _dirty = true;
+    });
+  }
+
   Future<void> _save(UserProfile me) async {
     final id = _classId;
     if (id == null) return;
@@ -25144,6 +25744,12 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
           for (final sid in _current)
             sid: _leaveIds.contains(sid) ? 'l' : (_marks[sid] == 'a' ? 'a' : 'p')
         },
+        // why a student was absent / late / dismissed (optional)
+        'reasons': {
+          for (final sid in _current)
+            if (!_leaveIds.contains(sid) && _reasons[sid] != null)
+              sid: _reasons[sid]!
+        },
         'byUid': me.uid,
         'byName': me.name.isEmpty ? me.email : me.name,
         'updatedAt': FieldValue.serverTimestamp(),
@@ -25153,6 +25759,8 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
         _saving = false;
         _dirty = false;
         _exists = true;
+        _byName = me.name.isEmpty ? me.email : me.name;
+        _savedAt = DateTime.now();
       });
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('Saved: ${_session == 'am' ? 'Shift A' : 'Shift B'}'
@@ -25172,7 +25780,6 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       initialDate: from ? _rFrom : _rTo,
       firstDate: DateTime(2020),
       lastDate: DateTime.now(),
-      selectableDayPredicate: (d) => d.weekday <= DateTime.friday,
     );
     if (p == null || !mounted) return;
     final d = DateTime(p.year, p.month, p.day);
@@ -25187,121 +25794,591 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     });
   }
 
-  Future<List<_DrTable>> _reportTables() => DailyAttendanceReport.tables(
+  Future<_DrAnalysis> _startAnalysis() => DailyAttendanceReport.analysis(
     from: _rFrom,
     to: _rTo,
-    classId: _rClass,
+    classIds: _rClasses,
     shift: _rShift,
-    status: _rStatus,
     secs: _secsSnap!,
     stus: _stusSnap!,
   );
 
+  void _runAnalysis() {
+    if (!mounted) return;
+    setState(() => _anFuture = _startAnalysis());
+  }
+
+  /// The downloaded report: the analysis first, then (optionally) the
+  /// students of every class.
+  Future<List<_DrTable>> _reportTables() async {
+    final a = await _startAnalysis();
+    if (a.registers == 0) {
+      throw Exception('No attendance was taken in this period.');
+    }
+    final out = [...DailyAttendanceReport.analysisTables(a)];
+    if (_rDetail) {
+      try {
+        out.addAll(await DailyAttendanceReport.tables(
+          from: _rFrom,
+          to: _rTo,
+          classIds: _rClasses,
+          shift: _rShift,
+          status: _rStatus,
+          secs: _secsSnap!,
+          stus: _stusSnap!,
+        ));
+      } catch (_) {}
+    }
+    return out;
+  }
+
   String get _reportPeriod =>
       DailyAttendanceReport.periodText(_rFrom, _rTo, _rShift, _rStatus);
 
-  Widget _reportPanel(List<SectionInfo> classes) {
-    final fmt = DateFormat('EEE d MMM yyyy');
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: ExpansionTile(
-        leading: const Icon(Icons.summarize),
-        title: const Text('Report',
-            style: TextStyle(fontWeight: FontWeight.w700)),
-        subtitle: const Text('Excel, Word, PDF and Print',
-            style: TextStyle(fontSize: 12)),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(spacing: 10, runSpacing: 10, children: [
-            OutlinedButton.icon(
-              onPressed: () => _pickReportDate(true),
-              icon: const Icon(Icons.calendar_today, size: 18),
-              label: Text('From ${fmt.format(_rFrom)}'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () => _pickReportDate(false),
-              icon: const Icon(Icons.event, size: 18),
-              label: Text('To ${fmt.format(_rTo)}'),
-            ),
-          ]),
-          const SizedBox(height: 12),
-          Wrap(spacing: 10, runSpacing: 10, children: [
-            SizedBox(
-              width: 220,
-              child: DropdownButtonFormField<String>(
-                value: classes.any((c) => c.id == _rClass) ? _rClass : '',
-                isExpanded: true,
-                decoration: const InputDecoration(
-                    labelText: 'Class',
-                    border: OutlineInputBorder(),
-                    isDense: true),
-                items: [
-                  const DropdownMenuItem(value: '', child: Text('All classes')),
-                  for (final c in classes)
-                    DropdownMenuItem(value: c.id, child: Text(c.fullName)),
-                ],
-                onChanged: (v) => setState(() => _rClass = v ?? ''),
+  /// Text of the Class field: "All classes", "1A, 1C" or "5 classes".
+  String _rClassText(List<SectionInfo> classes) {
+    final names = [
+      for (final c in classes)
+        if (_rClasses.contains(c.id)) c.fullName
+    ];
+    if (names.isEmpty || names.length == classes.length) return 'All classes';
+    return names.length <= 4 ? names.join(', ') : '${names.length} classes';
+  }
+
+  /// Tick one class, several classes or a whole form for the report.
+  Future<void> _pickReportClasses(List<SectionInfo> classes) async {
+    final byForm = <String, List<SectionInfo>>{};
+    for (final c in classes) {
+      byForm.putIfAbsent(c.form, () => []).add(c);
+    }
+    final sel = _rClasses.isEmpty
+        ? <String>{for (final c in classes) c.id}
+        : <String>{..._rClasses};
+    final res = await showDialog<Set<String>>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
+        bool? formState(List<SectionInfo> l) {
+          final n = l.where((c) => sel.contains(c.id)).length;
+          return n == 0 ? false : (n == l.length ? true : null);
+        }
+
+        return AlertDialog(
+          title: const Text('Select classes'),
+          content: SizedBox(
+            width: 340,
+            height: 420,
+            child: ListView(children: [
+              CheckboxListTile(
+                dense: true,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('All classes',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                value: sel.length == classes.length,
+                onChanged: (v) => setD(() {
+                  if (v == true) {
+                    sel.addAll(classes.map((c) => c.id));
+                  } else {
+                    sel.clear();
+                  }
+                }),
               ),
-            ),
-            SizedBox(
-              width: 200,
-              child: DropdownButtonFormField<String>(
-                value: _rShift,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                    labelText: 'Shift',
-                    border: OutlineInputBorder(),
-                    isDense: true),
-                items: const [
-                  DropdownMenuItem(value: '', child: Text('Shift A + B')),
-                  DropdownMenuItem(value: 'am', child: Text('Shift A')),
-                  DropdownMenuItem(value: 'pm', child: Text('Shift B')),
-                ],
-                onChanged: (v) => setState(() => _rShift = v ?? ''),
-              ),
-            ),
-            SizedBox(
-              width: 220,
-              child: DropdownButtonFormField<String>(
-                value: _rStatus,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                    labelText: 'Show',
-                    border: OutlineInputBorder(),
-                    isDense: true),
-                items: const [
-                  DropdownMenuItem(value: '', child: Text('All students')),
-                  DropdownMenuItem(value: 'a', child: Text('Absent only')),
-                  DropdownMenuItem(value: 'p', child: Text('Present only')),
-                ],
-                onChanged: (v) => setState(() => _rStatus = v ?? ''),
-              ),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          Text(
-              '${_rFrom == _rTo ? 'One day: each student shows Present / Absent for each shift.' : 'More than one day: each student shows Present, Absent, Sessions and Attendance %.'}'
-                  '${_rStatus == 'a' ? '\nAbsent only: students who were absent at least once.' : _rStatus == 'p' ? '\nPresent only: students who were never absent.' : ''}',
-              style: const TextStyle(fontSize: 12, color: Colors.black54)),
-          const SizedBox(height: 10),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: _ReportMenuButton(
-              fileName: () => _safeFile(
-                  'Daily-attendance-${DateFormat('yyyy-MM-dd').format(_rFrom)}'
-                      '${_rFrom == _rTo ? '' : '-to-${DateFormat('yyyy-MM-dd').format(_rTo)}'}'),
-              build: () async => DailyAttendanceReport.pdf(
-                  await _reportTables(), _reportPeriod),
-              buildXlsx: () async => DailyAttendanceReport.xlsx(
-                  await _reportTables(), _reportPeriod),
-              buildDocx: () async => DailyAttendanceReport.docx(
-                  await _reportTables(), _reportPeriod),
-            ),
+              const Divider(height: 1),
+              for (final e in byForm.entries) ...[
+                CheckboxListTile(
+                  dense: true,
+                  tristate: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(e.key,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  value: formState(e.value),
+                  onChanged: (_) => setD(() {
+                    if (formState(e.value) == true) {
+                      sel.removeAll(e.value.map((c) => c.id));
+                    } else {
+                      sel.addAll(e.value.map((c) => c.id));
+                    }
+                  }),
+                ),
+                for (final c in e.value)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 28),
+                    child: CheckboxListTile(
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: Text(c.fullName),
+                      value: sel.contains(c.id),
+                      onChanged: (v) => setD(() {
+                        if (v == true) {
+                          sel.add(c.id);
+                        } else {
+                          sel.remove(c.id);
+                        }
+                      }),
+                    ),
+                  ),
+              ],
+            ]),
           ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: sel.isEmpty ? null : () => Navigator.pop(ctx, sel),
+                child: Text('OK (${sel.length})')),
+          ],
+        );
+      }),
+    );
+    if (res == null || !mounted) return;
+    setState(
+            () => _rClasses = res.length == classes.length ? <String>{} : res);
+  }
+
+  /// Entry | Report (only the administrator has the Report).
+  Widget _viewSwitch() => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: SegmentedButton<String>(
+      showSelectedIcon: false,
+      segments: const [
+        ButtonSegment(
+            value: 'entry',
+            icon: Icon(Icons.edit_note),
+            label: Text('Entry')),
+        ButtonSegment(
+            value: 'report',
+            icon: Icon(Icons.analytics_outlined),
+            label: Text('Report')),
+      ],
+      selected: {_view},
+      onSelectionChanged: (v) => setState(() {
+        _view = v.first;
+        _anFuture = null; // the report is counted again each time
+      }),
+    ),
+  );
+
+  Widget _statTile(IconData icon, String label, String value, Color c) =>
+      Container(
+        width: 158,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: c.withAlpha(24),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: c.withAlpha(70)),
+        ),
+        child: Row(children: [
+          Icon(icon, color: c, size: 22),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(value,
+                      style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: c)),
+                  Text(label,
+                      style: const TextStyle(
+                          fontSize: 11, color: Colors.black54)),
+                ]),
+          ),
+        ]),
+      );
+
+  Widget _section(String title, Widget child, {String? sub}) => Card(
+    margin: const EdgeInsets.only(top: 12),
+    child: Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(title,
+            style:
+            const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700)),
+        if (sub != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(sub,
+                style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          ),
+        const SizedBox(height: 8),
+        child,
+      ]),
+    ),
+  );
+
+  Widget _scrollTable(List<String> heads, List<List<String>> rows,
+      {Set<int> numeric = const {},
+        bool totalRow = false,
+        Set<int> red = const {}}) {
+    TextStyle st(int i) {
+      if (totalRow && i == rows.length - 1) {
+        return const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5);
+      }
+      if (red.contains(i)) {
+        return const TextStyle(
+            color: _absentColor, fontWeight: FontWeight.w600, fontSize: 12.5);
+      }
+      return const TextStyle(fontSize: 12.5);
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: DataTable(
+        columnSpacing: 16,
+        headingRowHeight: 38,
+        dataRowMinHeight: 32,
+        dataRowMaxHeight: 46,
+        columns: [
+          for (var c = 0; c < heads.length; c++)
+            DataColumn(
+              numeric: numeric.contains(c),
+              label: Text(heads[c],
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w700, fontSize: 12)),
+            )
+        ],
+        rows: [
+          for (var i = 0; i < rows.length; i++)
+            DataRow(cells: [
+              for (var c = 0; c < heads.length; c++)
+                DataCell(Text(rows[i][c], style: st(i))),
+            ])
         ],
       ),
     );
+  }
+
+  /// The Report page: filters, then the analysis of the saved registers.
+  Widget _reportView(List<SectionInfo> classes) {
+    _anFuture ??= _startAnalysis();
+    final fmt = DateFormat('EEE d MMM yyyy');
+    final today = _today();
+    void quick(DateTime a, DateTime b) {
+      setState(() {
+        _rFrom = a;
+        _rTo = b;
+        _anFuture = _startAnalysis();
+      });
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+      children: [
+        _viewSwitch(),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          ActionChip(
+              avatar: const Icon(Icons.today, size: 16),
+              label: const Text('Today'),
+              onPressed: () => quick(today, today)),
+          ActionChip(
+              label: const Text('This week'),
+              onPressed: () => quick(_monday(today), today)),
+          ActionChip(
+              label: const Text('This month'),
+              onPressed: () => quick(DateTime(today.year, today.month, 1), today)),
+        ]),
+        const SizedBox(height: 10),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          OutlinedButton.icon(
+            onPressed: () async {
+              await _pickReportDate(true);
+              _runAnalysis();
+            },
+            icon: const Icon(Icons.calendar_today, size: 18),
+            label: Text('From ${fmt.format(_rFrom)}'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () async {
+              await _pickReportDate(false);
+              _runAnalysis();
+            },
+            icon: const Icon(Icons.event, size: 18),
+            label: Text('To ${fmt.format(_rTo)}'),
+          ),
+        ]),
+        const SizedBox(height: 12),
+        InkWell(
+          borderRadius: BorderRadius.circular(4),
+          onTap: () async {
+            await _pickReportClasses(classes);
+            _runAnalysis();
+          },
+          child: InputDecorator(
+            decoration: const InputDecoration(
+              labelText: 'Class',
+              border: OutlineInputBorder(),
+              isDense: true,
+              prefixIcon: Icon(Icons.groups_2_outlined),
+              suffixIcon: Icon(Icons.arrow_drop_down),
+            ),
+            child: Text(_rClassText(classes),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          SizedBox(
+            width: 200,
+            child: DropdownButtonFormField<String>(
+              value: _rShift,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                  labelText: 'Shift',
+                  border: OutlineInputBorder(),
+                  isDense: true),
+              items: const [
+                DropdownMenuItem(value: '', child: Text('Shift A + B')),
+                DropdownMenuItem(value: 'am', child: Text('Shift A')),
+                DropdownMenuItem(value: 'pm', child: Text('Shift B')),
+              ],
+              onChanged: (v) {
+                _rShift = v ?? '';
+                _runAnalysis();
+              },
+            ),
+          ),
+          SizedBox(
+            width: 220,
+            child: DropdownButtonFormField<String>(
+              value: _rStatus,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                  labelText: 'Student lists show',
+                  border: OutlineInputBorder(),
+                  isDense: true),
+              items: const [
+                DropdownMenuItem(value: '', child: Text('All students')),
+                DropdownMenuItem(value: 'a', child: Text('Absent only')),
+                DropdownMenuItem(value: 'p', child: Text('Present only')),
+              ],
+              onChanged: (v) => setState(() => _rStatus = v ?? ''),
+            ),
+          ),
+        ]),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Download also lists the students of each class',
+              style: TextStyle(fontSize: 13)),
+          value: _rDetail,
+          onChanged: (v) => setState(() => _rDetail = v),
+        ),
+        FutureBuilder<_DrAnalysis>(
+          future: _anFuture,
+          builder: (ctx, snap) {
+            if (snap.connectionState != ConnectionState.done) {
+              return const Padding(
+                padding: EdgeInsets.all(32),
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            if (snap.hasError) {
+              return _msg(
+                  '${snap.error}'.replaceFirst('Exception: ', ''),
+                  error: true);
+            }
+            return _analysisView(snap.data!);
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _analysisView(_DrAnalysis a) {
+    final pending = a.pending;
+    final redRows = {
+      for (var i = 0; i < a.rows.length; i++)
+        if (a.isPending(a.rows[i])) i
+    };
+    final classRows = <List<String>>[
+      for (final r in a.rows)
+        [
+          r.cls.label,
+          '${r.students}',
+          a.shiftCell(r, 'am'),
+          a.shiftCell(r, 'pm'),
+          r.takenBy.isEmpty ? '-' : r.takenBy,
+          '${r.present}',
+          '${r.absent}',
+          '${r.leave}',
+          r.pct,
+          '${r.absentIds.length}',
+        ],
+      [
+        'TOTAL',
+        '${a.students}',
+        a.single
+            ? '${a.rows.where((r) => r.regA > 0).length}/${a.rows.length}'
+            : '${a.regA}',
+        a.single
+            ? '${a.rows.where((r) => r.regB > 0).length}/${a.rows.length}'
+            : '${a.regB}',
+        '-',
+        '${a.present}',
+        '${a.absent}',
+        '${a.leave}',
+        a.pct,
+        '${a.absentStudents}',
+      ],
+    ];
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 4),
+      Align(
+        alignment: Alignment.centerLeft,
+        child: _ReportMenuButton(
+          label: 'Download / print',
+          fileName: () => _safeFile(
+              'Daily-attendance-report-${DateFormat('yyyy-MM-dd').format(_rFrom)}'
+                  '${_rFrom == _rTo ? '' : '-to-${DateFormat('yyyy-MM-dd').format(_rTo)}'}'),
+          build: () async => DailyAttendanceReport.pdf(
+              await _reportTables(), _reportPeriod),
+          buildXlsx: () async => DailyAttendanceReport.xlsx(
+              await _reportTables(), _reportPeriod),
+          buildDocx: () async => DailyAttendanceReport.docx(
+              await _reportTables(), _reportPeriod),
+        ),
+      ),
+      const SizedBox(height: 12),
+      Wrap(spacing: 10, runSpacing: 10, children: [
+        _statTile(
+            Icons.fact_check_outlined,
+            'Classes took attendance',
+            '${a.classesTaken} of ${a.rows.length}',
+            pending.isEmpty ? _presentColor : _reasonColor),
+        _statTile(Icons.menu_book_outlined, 'Registers',
+            '${a.registers}', const Color(0xFF455A64)),
+        _statTile(Icons.groups_outlined, 'Students', '${a.students}',
+            const Color(0xFF455A64)),
+        _statTile(Icons.check_circle_outline, 'Present', '${a.present}',
+            _presentColor),
+        _statTile(
+            Icons.cancel_outlined, 'Absent', '${a.absent}', _absentColor),
+        _statTile(Icons.event_busy_outlined, 'Leave', '${a.leave}',
+            _leaveColor),
+        _statTile(Icons.percent, 'Attendance', a.pct, _presentColor),
+        _statTile(Icons.person_off_outlined, 'Students absent',
+            '${a.absentStudents}', _absentColor),
+      ]),
+      Card(
+        margin: const EdgeInsets.only(top: 12),
+        color: (pending.isEmpty ? _presentColor : _absentColor).withAlpha(20),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: pending.isEmpty
+              ? const Row(children: [
+            Icon(Icons.check_circle, color: _presentColor),
+            SizedBox(width: 8),
+            Expanded(
+                child: Text('All classes have taken the attendance.',
+                    style: TextStyle(fontWeight: FontWeight.w600))),
+          ])
+              : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                    'Not taken: ${pending.length} '
+                        'class${pending.length == 1 ? '' : 'es'}',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w700, color: _absentColor)),
+                const SizedBox(height: 8),
+                Wrap(spacing: 6, runSpacing: 6, children: [
+                  for (final p in pending)
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(p, style: const TextStyle(fontSize: 12)),
+                    ),
+                ]),
+              ]),
+        ),
+      ),
+      _section(
+        'Classes and the user who took the attendance',
+        _scrollTable(const [
+          'Class',
+          'Students',
+          'Shift A',
+          'Shift B',
+          'Taken by',
+          'Present',
+          'Absent',
+          'Leave',
+          'Attendance',
+          'Absent students',
+        ], classRows, totalRow: true, red: redRows, numeric: const {1, 5, 6, 7, 9}),
+        sub: a.single
+            ? 'One day: each shift shows Taken / Not taken.'
+            : 'Shift A / Shift B = number of registers taken in the period.',
+      ),
+      if (a.absentRows.isNotEmpty)
+        _section(
+          'Absent students by class',
+          _scrollTable(const [
+            'Class',
+            'Student name',
+            'Times absent',
+            'Reasons'
+          ], a.absentRows, numeric: const {2}),
+          sub: '${a.absentRows.length} student(s) absent at least once.',
+        ),
+      if (a.reasons.isNotEmpty)
+        _section(
+          'Reasons',
+          _scrollTable(const [
+            'Reason',
+            'Absent',
+            'Present'
+          ], [
+            for (final e in a.reasons.entries)
+              [e.key, '${e.value[0]}', '${e.value[1]}'],
+          ], numeric: const {1, 2}),
+          sub: 'Present = came, but late / dismissed (a reason was given).',
+        ),
+      if (!a.single && a.days.isNotEmpty)
+        _section(
+          'Absent by day',
+          _scrollTable(const [
+            'Date',
+            'Registers',
+            'Present',
+            'Absent',
+            'Leave',
+            'Attendance'
+          ], [
+            for (final d in a.days)
+              [
+                DateFormat('EEE d MMM yyyy')
+                    .format(DateTime.tryParse(d.date) ?? a.from),
+                '${d.regs}',
+                '${d.present}',
+                '${d.absent}',
+                '${d.leave}',
+                _drPct(d.present, d.present + d.absent),
+              ]
+          ], numeric: const {1, 2, 3, 4}),
+        ),
+      if (a.topAbsent.isNotEmpty)
+        _section(
+          'Most absent students',
+          _scrollTable(const [
+            'No.',
+            'Student name',
+            'Class',
+            'Times absent',
+            'Reasons'
+          ], [
+            for (var i = 0; i < a.topAbsent.length; i++)
+              [
+                '${i + 1}',
+                a.topAbsent[i].name,
+                a.topAbsent[i].cls,
+                '${a.topAbsent[i].count}',
+                a.topAbsent[i].why.isEmpty ? '-' : a.topAbsent[i].why.join(', '),
+              ]
+          ], numeric: const {0, 3}),
+          sub: 'Top ${a.topAbsent.length} by number of absences.',
+        ),
+    ]);
   }
 
   Future<void> _pickDate() async {
@@ -25310,7 +26387,6 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       initialDate: _date,
       firstDate: DateTime(2020),
       lastDate: DateTime.now(),
-      selectableDayPredicate: (d) => d.weekday <= DateTime.friday,
     );
     if (p == null || !mounted) return;
     setState(() => _date = DateTime(p.year, p.month, p.day));
@@ -25377,6 +26453,8 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
           ? 'None of your classes was found. Ask the administrator.'
           : 'There are no classes yet.');
     }
+    // the administrator can switch to the Report (analysis) page
+    if (_view == 'report' && me.fullAccess) return _reportView(classes);
     final cid =
     classes.any((c) => c.id == _classId) ? _classId! : classes.first.id;
     if (cid != _classId) {
@@ -25425,7 +26503,6 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
 
     final today = DateTime.now();
     final canEdit = !todayOnly || _sameDay(_date, today);
-    final isWeekend = today.weekday > DateTime.friday;
     _current = [for (final r in students) r['id']!];
 
     // fixed numbers: saved ones first; a student without a number yet goes
@@ -25479,7 +26556,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
         // only the administrator sees the report
-        if (me.fullAccess) _reportPanel(classes),
+        if (me.fullAccess) _viewSwitch(),
         DropdownButtonFormField<String>(
           value: cid,
           isExpanded: true,
@@ -25529,15 +26606,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                 },
               ),
             ]),
-        if (todayOnly && isWeekend)
-          const Padding(
-            padding: EdgeInsets.only(top: 10),
-            child: Text(
-                'Attendance is taken Monday to Friday. Today is a weekend, '
-                    'so you can only look at the last school day.',
-                style: TextStyle(fontSize: 12, color: Colors.black54)),
-          )
-        else if (todayOnly)
+        if (todayOnly)
           const Padding(
             padding: EdgeInsets.only(top: 10),
             child: Text('You can take today\'s attendance of your classes.',
@@ -25596,9 +26665,20 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
               onSelected: (_) => setState(() => _show = 'l'),
             ),
           if (_exists)
-            const Chip(
+            Chip(
               visualDensity: VisualDensity.compact,
-              label: Text('Register saved', style: TextStyle(fontSize: 12)),
+              avatar: const Icon(Icons.how_to_reg, size: 16),
+              label: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 320),
+                child: Text(
+                    _byName.isEmpty
+                        ? 'Register saved'
+                        : 'Taken by $_byName'
+                        '${_savedAt == null ? '' : ' · ${DateFormat('d MMM, h:mm a').format(_savedAt!)}'}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12)),
+              ),
             ),
           if (!restricted && vacantTotal > 0)
             ActionChip(
@@ -25631,10 +26711,12 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
               if (allVal == true) {
                 for (final r in eligible) {
                   _marks[r['id']!] = 'a';
+                  _reasons.remove(r['id']);
                 }
               } else {
                 for (final r in eligible) {
                   _marks.remove(r['id']);
+                  _reasons.remove(r['id']);
                 }
               }
               _dirty = true;
@@ -25778,16 +26860,34 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                             onPressed: () => _leaveDialog(students[i]),
                           ),
                         ] else ...[
-                          Text(
-                              _marks[students[i]['id']] == 'a'
-                                  ? 'Absent'
-                                  : 'Present',
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: _marks[students[i]['id']] == 'a'
-                                      ? _absentColor
-                                      : _presentColor)),
+                          Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Text(
+                                    _marks[students[i]['id']] == 'a'
+                                        ? 'Absent'
+                                        : 'Present',
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: _marks[students[i]['id']] == 'a'
+                                            ? _absentColor
+                                            : _presentColor)),
+                                if (_reasons[students[i]['id']] != null)
+                                  ConstrainedBox(
+                                    constraints:
+                                    const BoxConstraints(maxWidth: 150),
+                                    child: Text(
+                                        attendanceReasonText(
+                                            _reasons[students[i]['id']]),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: _reasonColor)),
+                                  ),
+                              ]),
                           Checkbox(
                             value: _marks[students[i]['id']] != 'a',
                             activeColor: _presentColor,
@@ -25804,9 +26904,24 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                               } else {
                                 _marks[students[i]['id']!] = 'a';
                               }
+                              // a new mark: the old reason no longer fits
+                              _reasons.remove(students[i]['id']);
                               _dirty = true;
                             }),
                           ),
+                          if (canEdit)
+                            IconButton(
+                              tooltip: 'Reason: sick, late, dismissed...',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                  _reasons[students[i]['id']] != null
+                                      ? Icons.edit_note
+                                      : Icons.note_add_outlined,
+                                  color: _reasons[students[i]['id']] != null
+                                      ? _reasonColor
+                                      : Colors.black38),
+                              onPressed: () => _reasonDialog(students[i]),
+                            ),
                           if (canEdit)
                             IconButton(
                               tooltip: 'Give leave for a period',
@@ -38652,3 +39767,663 @@ Firestore:
 
 (Firebase Storage is no longer used.)
 ------------------------------------------------------------------------------ */
+
+// ======================= ACADEMIC (Scheme of work + Lesson plan) =======================
+/// The Academic page: a Scheme of work generator and a Lesson plan generator.
+/// Both fill a ready, editable plan from the form, the subject and the topics
+/// the teacher types; the result can be edited and downloaded / printed
+/// (PDF, Excel, Word) with the school letterhead like the other reports.
+class AcademicScreen extends StatelessWidget {
+  const AcademicScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) => DefaultTabController(
+    length: 2,
+    child: Scaffold(
+      appBar: AppBar(
+        title: const Text('Academic'),
+        bottom: const TabBar(tabs: [
+          Tab(icon: Icon(Icons.calendar_view_week), text: 'Scheme of work'),
+          Tab(icon: Icon(Icons.menu_book), text: 'Lesson plan'),
+        ]),
+      ),
+      body: const Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: 900),
+          child: TabBarView(children: [
+            SchemeOfWorkGenerator(),
+            LessonPlanGenerator(),
+          ]),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Shared small helpers of the two generators.
+Widget _acField(TextEditingController c, String label,
+    {int maxLines = 1, String? hint, TextInputType? type}) =>
+    TextField(
+      controller: c,
+      maxLines: maxLines,
+      minLines: maxLines > 1 ? 2 : 1,
+      keyboardType: type ?? (maxLines > 1 ? TextInputType.multiline : null),
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: hint,
+        border: const OutlineInputBorder(),
+        isDense: true,
+        alignLabelWithHint: maxLines > 1,
+      ),
+    );
+
+Widget _acDrop(String label, String? value, List<String> items,
+    ValueChanged<String?> onChanged,
+    {double width = 200}) =>
+    SizedBox(
+      width: width,
+      child: DropdownButtonFormField<String>(
+        value: items.contains(value) ? value : null,
+        isExpanded: true,
+        decoration: InputDecoration(
+            labelText: label,
+            border: const OutlineInputBorder(),
+            isDense: true),
+        items: [
+          for (final i in items) DropdownMenuItem(value: i, child: Text(i)),
+        ],
+        onChanged: onChanged,
+      ),
+    );
+
+/// The signed-in person's name (to pre-fill the Teacher field).
+void _acFillTeacher(TextEditingController c, bool Function() mounted,
+    VoidCallback refresh) {
+  UserProfile.watchMine().first.then((p) {
+    if (!mounted() || c.text.isNotEmpty) return;
+    c.text = p.name;
+    refresh();
+  }).catchError((_) {});
+}
+
+String _acOneLine(String s) =>
+    s.replaceAll(RegExp(r'\s*\n\s*'), '  ').trim();
+
+// ---------------------------------------------------------------- Scheme of work
+class _SowRow {
+  final TextEditingController week, topic, objectives, activities, resources,
+      assessment;
+  _SowRow(String w, String t, String o, String a, String r, String s)
+      : week = TextEditingController(text: w),
+        topic = TextEditingController(text: t),
+        objectives = TextEditingController(text: o),
+        activities = TextEditingController(text: a),
+        resources = TextEditingController(text: r),
+        assessment = TextEditingController(text: s);
+
+  void dispose() {
+    week.dispose();
+    topic.dispose();
+    objectives.dispose();
+    activities.dispose();
+    resources.dispose();
+    assessment.dispose();
+  }
+}
+
+class SchemeOfWorkGenerator extends StatefulWidget {
+  const SchemeOfWorkGenerator({super.key});
+
+  @override
+  State<SchemeOfWorkGenerator> createState() => _SchemeOfWorkGeneratorState();
+}
+
+class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  static const _terms = ['Term 1', 'Term 2', 'Term 3'];
+  static const _objectives = [
+    'Explain the key ideas of {t}.',
+    'Apply {t} to solve simple problems and examples.',
+    'Practise and consolidate {t} through guided exercises.',
+    'Analyse and discuss {t} using real-life examples.',
+  ];
+  static const _activities = [
+    'Teacher explains with examples; students take notes and ask questions.',
+    'Pair and group work on practical tasks, then class discussion.',
+    'Guided practice followed by individual exercises.',
+    'Demonstration, student presentations and feedback.',
+  ];
+  static const _resources = [
+    'Textbook, whiteboard, charts',
+    'Textbook, worksheets, past papers',
+    'Real objects / models, charts, notebooks',
+    'Textbook, projector or board, exercise books',
+  ];
+  static const _assessment = [
+    'Oral questions and class exercise',
+    'Short quiz',
+    'Homework marking and feedback',
+    'Observation and group-work feedback',
+  ];
+
+  String? _form, _subject;
+  String _term = 'Term 1';
+  int _weeks = 12;
+  bool _revision = true;
+  String? _error;
+  final _teacher = TextEditingController();
+  final _topics = TextEditingController();
+  final List<_SowRow> _rows = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _teacher.dispose();
+    _topics.dispose();
+    for (final r in _rows) {
+      r.dispose();
+    }
+    super.dispose();
+  }
+
+  String _fill(List<String> l, int i, String t) =>
+      l[i % l.length].replaceAll('{t}', t);
+
+  void _generate() {
+    final topics = [
+      for (final l in _topics.text.split('\n'))
+        if (l.trim().isNotEmpty) l.trim()
+    ];
+    if (_form == null || _subject == null) {
+      setState(() => _error = 'Pick the form and the subject.');
+      return;
+    }
+    if (topics.isEmpty) {
+      setState(() => _error = 'Write at least one topic (one topic per line).');
+      return;
+    }
+    final w = _revision && _weeks > 1 ? _weeks - 1 : _weeks;
+    final n = topics.length;
+    final fresh = <_SowRow>[];
+    var lastIdx = -1, occ = 0;
+    for (var i = 0; i < w; i++) {
+      String topic;
+      if (n >= w) {
+        // more topics than weeks: several topics share a week
+        final a = i * n ~/ w, b = (i + 1) * n ~/ w;
+        topic = topics.sublist(a, b).join('; ');
+        occ = 0;
+      } else {
+        // fewer topics than weeks: a topic lasts several weeks
+        final idx = i * n ~/ w;
+        if (idx != lastIdx) {
+          occ = 0;
+          lastIdx = idx;
+        } else {
+          occ++;
+        }
+        topic = occ == 0 ? topics[idx] : '${topics[idx]} (continued)';
+      }
+      final base = topic.replaceAll(' (continued)', '');
+      fresh.add(_SowRow(
+        '${i + 1}',
+        topic,
+        _fill(_objectives, occ, base),
+        _fill(_activities, i, base),
+        _fill(_resources, i, base),
+        _fill(_assessment, i, base),
+      ));
+    }
+    if (_revision && _weeks > 1) {
+      fresh.add(_SowRow(
+        '$_weeks',
+        'Revision and end of term assessment',
+        'Revise the topics taught in the term and be assessed on them.',
+        'Revision exercises, question and answer, end of term test.',
+        'Past papers, revision notes, exercise books',
+        'End of term test and feedback',
+      ));
+    }
+    setState(() {
+      for (final r in _rows) {
+        r.dispose();
+      }
+      _rows
+        ..clear()
+        ..addAll(fresh);
+      _error = null;
+    });
+  }
+
+  String get _period =>
+      '$_form  |  $_subject  |  $_term'
+          '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
+
+  List<_DrTable> _tables() => [
+    _DrTable(
+      title: 'Scheme of work - $_subject, $_form, $_term',
+      headers: const [
+        'Week',
+        'Topic',
+        'Objectives',
+        'Teaching activities',
+        'Resources',
+        'Assessment'
+      ],
+      rows: [
+        for (final r in _rows)
+          [
+            r.week.text,
+            _acOneLine(r.topic.text),
+            _acOneLine(r.objectives.text),
+            _acOneLine(r.activities.text),
+            _acOneLine(r.resources.text),
+            _acOneLine(r.assessment.text),
+          ]
+      ],
+      weights: const [0.7, 2.2, 3.0, 3.0, 2.0, 2.0],
+      left: const {1, 2, 3, 4, 5},
+      text: const {1, 2, 3, 4, 5},
+      notes: [
+        'Weeks: $_weeks   |   Topics: ${_rows.length} row(s)',
+        if (_teacher.text.trim().isNotEmpty)
+          'Teacher: ${_teacher.text.trim()}',
+      ],
+    )
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final forms = teacherScope.value.formList;
+    final subjects = teacherScope.value.subjectList;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      children: [
+        const Text('Scheme of work generator',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        const Text(
+            'Choose the form, subject and term, type the topics (one per '
+                'line), then generate. You can edit every cell before you '
+                'download.',
+            style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+        const SizedBox(height: 14),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          _acDrop('Form', _form, forms, (v) => setState(() => _form = v),
+              width: 160),
+          _acDrop('Subject', _subject, subjects,
+                  (v) => setState(() => _subject = v),
+              width: 230),
+          _acDrop('Term', _term, _terms,
+                  (v) => setState(() => _term = v ?? 'Term 1'),
+              width: 140),
+          SizedBox(
+            width: 140,
+            child: DropdownButtonFormField<int>(
+              value: _weeks,
+              decoration: const InputDecoration(
+                  labelText: 'Weeks',
+                  border: OutlineInputBorder(),
+                  isDense: true),
+              items: [
+                for (var i = 4; i <= 20; i++)
+                  DropdownMenuItem(value: i, child: Text('$i weeks')),
+              ],
+              onChanged: (v) => setState(() => _weeks = v ?? 12),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        SizedBox(width: 400, child: _acField(_teacher, 'Teacher')),
+        const SizedBox(height: 10),
+        _acField(_topics, 'Topics (one per line)',
+            maxLines: 6,
+            hint: 'e.g.\nNumbers and place value\nFractions\nDecimals'),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Last week is revision and end of term test',
+              style: TextStyle(fontSize: 13)),
+          value: _revision,
+          onChanged: (v) => setState(() => _revision = v),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(_error!, style: const TextStyle(color: Colors.red)),
+          ),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          FilledButton.icon(
+            onPressed: _generate,
+            icon: const Icon(Icons.auto_fix_high),
+            label: Text(_rows.isEmpty ? 'Generate' : 'Generate again'),
+          ),
+          if (_rows.isNotEmpty)
+            _ReportMenuButton(
+              label: 'Download / print',
+              fileName: () =>
+                  _safeFile('Scheme-of-work-$_subject-$_form-$_term'),
+              build: () async => DailyAttendanceReport.pdf(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+              buildXlsx: () async => DailyAttendanceReport.xlsx(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+              buildDocx: () async => DailyAttendanceReport.docx(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+            ),
+        ]),
+        for (final r in _rows)
+          Card(
+            margin: const EdgeInsets.only(top: 12),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(children: [
+                Row(children: [
+                  SizedBox(width: 90, child: _acField(r.week, 'Week')),
+                  const SizedBox(width: 10),
+                  Expanded(child: _acField(r.topic, 'Topic')),
+                ]),
+                const SizedBox(height: 10),
+                _acField(r.objectives, 'Objectives', maxLines: 3),
+                const SizedBox(height: 10),
+                _acField(r.activities, 'Teaching activities', maxLines: 3),
+                const SizedBox(height: 10),
+                Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Expanded(child: _acField(r.resources, 'Resources', maxLines: 2)),
+                  const SizedBox(width: 10),
+                  Expanded(child: _acField(r.assessment, 'Assessment', maxLines: 2)),
+                ]),
+              ]),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------- Lesson plan
+class LessonPlanGenerator extends StatefulWidget {
+  const LessonPlanGenerator({super.key});
+
+  @override
+  State<LessonPlanGenerator> createState() => _LessonPlanGeneratorState();
+}
+
+class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  static const _durations = ['40', '45', '60', '80', '90'];
+  // (key, label)
+  static const _sections = <(String, String)>[
+    ('objectives', 'Learning objectives'),
+    ('prior', 'Prior knowledge'),
+    ('resources', 'Teaching and learning resources'),
+    ('intro', 'Introduction'),
+    ('development', 'Development (presentation)'),
+    ('practice', 'Student activity / practice'),
+    ('conclusion', 'Conclusion'),
+    ('assessment', 'Assessment'),
+    ('homework', 'Homework'),
+    ('reflection', 'Teacher reflection'),
+  ];
+
+  String? _form, _subject;
+  String _duration = '45';
+  DateTime _date = DateTime.now();
+  bool _generated = false;
+  String? _error;
+  final _teacher = TextEditingController();
+  final _class = TextEditingController();
+  final _size = TextEditingController();
+  final _topic = TextEditingController();
+  final _subtopic = TextEditingController();
+  final Map<String, TextEditingController> _c = {
+    for (final s in _sections) s.$1: TextEditingController()
+  };
+  final Map<String, String> _time = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    for (final c in [_teacher, _class, _size, _topic, _subtopic, ..._c.values]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _generate() {
+    final t = _topic.text.trim();
+    if (_form == null || _subject == null) {
+      setState(() => _error = 'Pick the form and the subject.');
+      return;
+    }
+    if (t.isEmpty) {
+      setState(() => _error = 'Write the topic of the lesson.');
+      return;
+    }
+    final sub = _subtopic.text.trim();
+    final focus = sub.isEmpty ? t : '$sub ($t)';
+    final d = int.tryParse(_duration) ?? 45;
+    final intro = (d * 0.15).round();
+    final dev = (d * 0.40).round();
+    final prac = (d * 0.30).round();
+    final conc = d - intro - dev - prac;
+    final subject = _subject!;
+    setState(() {
+      _time
+        ..['intro'] = '$intro min'
+        ..['development'] = '$dev min'
+        ..['practice'] = '$prac min'
+        ..['conclusion'] = '$conc min';
+      _c['objectives']!.text =
+      'By the end of the lesson, students should be able to:\n'
+          '1. Explain the main ideas of $focus.\n'
+          '2. Give examples related to $focus.\n'
+          '3. Apply $focus to solve exercises correctly.\n'
+          '4. Work with others and present their answers clearly.';
+      _c['prior']!.text =
+      'Students already know the basic ideas that lead to $t '
+          'from earlier lessons in $subject.';
+      _c['resources']!.text =
+      'Textbook, whiteboard and markers, charts / worksheets, exercise books.';
+      _c['intro']!.text =
+      'Greet the students and check attendance. Review the previous lesson '
+          'with 2-3 quick questions. Introduce the topic "$focus" and write '
+          'the objectives on the board.';
+      _c['development']!.text =
+      'Step 1: Explain the key terms and ideas of $focus with simple '
+          'examples on the board.\n'
+          'Step 2: Work through two examples together with the students, '
+          'asking questions at each step.\n'
+          'Step 3: Check understanding with short questions and correct '
+          'misunderstandings.';
+      _c['practice']!.text =
+      'Students work in pairs / small groups on exercises about $focus. '
+          'The teacher moves around, helps, and some groups present their '
+          'answers to the class.';
+      _c['conclusion']!.text =
+      'Summarise the main points of $focus with the students. Ask 2-3 '
+          'closing questions and tell the students what the next lesson '
+          'will cover.';
+      _c['assessment']!.text =
+      'Oral questions during the lesson, marking of the class exercise, '
+          'and observation of group work.';
+      _c['homework']!.text =
+      'Give short exercises on $focus to be done at home and checked '
+          'in the next lesson.';
+      _c['reflection']!.text = '';
+      _generated = true;
+      _error = null;
+    });
+  }
+
+  String get _period =>
+      '$_form  |  $_subject  |  ${DateFormat('EEE d MMM yyyy').format(_date)}';
+
+  List<_DrTable> _tables() {
+    String v(String k) => _acOneLine(_c[k]!.text);
+    return [
+      _DrTable(
+        title: 'Lesson details',
+        headers: const ['Item', 'Details'],
+        rows: [
+          ['Form / class',
+            '$_form${_class.text.trim().isEmpty ? '' : ' - ${_class.text.trim()}'}'],
+          ['Subject', _subject ?? ''],
+          ['Topic', _topic.text.trim()],
+          if (_subtopic.text.trim().isNotEmpty)
+            ['Sub-topic', _subtopic.text.trim()],
+          ['Date', DateFormat('EEE d MMM yyyy').format(_date)],
+          ['Duration', '$_duration minutes'],
+          if (_size.text.trim().isNotEmpty)
+            ['Number of students', _size.text.trim()],
+          if (_teacher.text.trim().isNotEmpty)
+            ['Teacher', _teacher.text.trim()],
+        ],
+        weights: const [1.4, 5],
+        left: const {0, 1},
+        text: const {0, 1},
+      ),
+      _DrTable(
+        title: 'Lesson plan - ${_topic.text.trim()}',
+        headers: const ['Stage', 'Time', 'Content / activities'],
+        rows: [
+          for (final s in _sections)
+            [s.$2, _time[s.$1] ?? '-', v(s.$1)],
+        ],
+        weights: const [2.0, 0.9, 6.5],
+        left: const {0, 2},
+        text: const {0, 1, 2},
+      ),
+    ];
+  }
+
+  Future<void> _pickDate() async {
+    final p = await showDatePicker(
+      context: context,
+      initialDate: _date,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 400)),
+    );
+    if (p != null && mounted) setState(() => _date = p);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final forms = teacherScope.value.formList;
+    final subjects = teacherScope.value.subjectList;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      children: [
+        const Text('Lesson plan generator',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        const Text(
+            'Enter the lesson details and the topic, then generate. The '
+                'plan is split into timed stages and you can edit every part '
+                'before you download.',
+            style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+        const SizedBox(height: 14),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          _acDrop('Form', _form, forms, (v) => setState(() => _form = v),
+              width: 160),
+          _acDrop('Subject', _subject, subjects,
+                  (v) => setState(() => _subject = v),
+              width: 230),
+          _acDrop('Duration (min)', _duration, _durations,
+                  (v) => setState(() => _duration = v ?? '45'),
+              width: 150),
+          SizedBox(
+            height: 40,
+            child: OutlinedButton.icon(
+              onPressed: _pickDate,
+              icon: const Icon(Icons.calendar_today, size: 18),
+              label: Text(DateFormat('EEE d MMM yyyy').format(_date)),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          SizedBox(width: 260, child: _acField(_teacher, 'Teacher')),
+          SizedBox(width: 160, child: _acField(_class, 'Class (e.g. 2C)')),
+          SizedBox(
+              width: 160,
+              child: _acField(_size, 'Number of students',
+                  type: TextInputType.number)),
+        ]),
+        const SizedBox(height: 10),
+        _acField(_topic, 'Topic', hint: 'e.g. Fractions'),
+        const SizedBox(height: 10),
+        _acField(_subtopic, 'Sub-topic (optional)',
+            hint: 'e.g. Adding fractions with different denominators'),
+        const SizedBox(height: 12),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(_error!, style: const TextStyle(color: Colors.red)),
+          ),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          FilledButton.icon(
+            onPressed: _generate,
+            icon: const Icon(Icons.auto_fix_high),
+            label: Text(_generated ? 'Generate again' : 'Generate'),
+          ),
+          if (_generated)
+            _ReportMenuButton(
+              label: 'Download / print',
+              fileName: () => _safeFile(
+                  'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
+              build: () async => DailyAttendanceReport.pdf(
+                  _tables(), _period,
+                  title: 'LESSON PLAN'),
+              buildXlsx: () async => DailyAttendanceReport.xlsx(
+                  _tables(), _period,
+                  title: 'LESSON PLAN'),
+              buildDocx: () async => DailyAttendanceReport.docx(
+                  _tables(), _period,
+                  title: 'LESSON PLAN'),
+            ),
+        ]),
+        if (_generated)
+          for (final s in _sections)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                          _time[s.$1] == null
+                              ? s.$2
+                              : '${s.$2}  (${_time[s.$1]})',
+                          style: const TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w700)),
+                    ),
+                    _acField(_c[s.$1]!, s.$2,
+                        maxLines: s.$1 == 'reflection' ? 2 : 4),
+                  ]),
+            ),
+      ],
+    );
+  }
+}
