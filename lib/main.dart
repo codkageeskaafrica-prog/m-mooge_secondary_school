@@ -15155,20 +15155,49 @@ class StudentAccounts {
       for (final id in ids) await db.collection('students').doc(id).get()
     ];
     final secForm = <String, String>{};
+    final secInfo = <String, SectionInfo>{};
     try {
       for (final d in (await db.collection('sections').get()).docs) {
         secForm[d.id] = '${d.data()['form'] ?? ''}';
+        secInfo[d.id] = SectionInfo.fromDoc(d);
       }
     } catch (_) {}
-    final todo = <DocumentSnapshot<Map<String, dynamic>>>[];
-    final classOf = await _sectionLabels();
     String clsOf(Map<String, dynamic> m) =>
-        classOf['${m['sectionId'] ?? ''}'] ?? '';
+        secInfo['${m['sectionId'] ?? ''}']?.fullName ?? '';
+    // A student of a divided class (1A - Section C) is a COPY of the student
+    // in the whole class (1A). Count each student once, like the Students
+    // screen does: a section student is real only if the whole class does
+    // not have that name.
+    String nameKey(Map<String, dynamic> m) {
+      final x = secInfo['${m['sectionId'] ?? ''}']!;
+      return '${SectionInfo.code(x.form, x.classKey)}|'
+          '${'${m['name'] ?? ''}'.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ')}';
+    }
+
+    final realIds = <String>{};
+    final seenKey = <String>{};
+    for (final d in docs) {
+      final m = d.data();
+      if (m == null || !secInfo.containsKey('${m['sectionId'] ?? ''}')) continue;
+      if (!secInfo['${m['sectionId']}']!.isSub) {
+        seenKey.add(nameKey(m));
+        realIds.add(d.id);
+      }
+    }
+    for (final d in docs) {
+      final m = d.data();
+      if (m == null || !secInfo.containsKey('${m['sectionId'] ?? ''}')) continue;
+      if (secInfo['${m['sectionId']}']!.isSub && seenKey.add(nameKey(m))) {
+        realIds.add(d.id);
+      }
+    }
+    final todo = <DocumentSnapshot<Map<String, dynamic>>>[];
     for (final d in docs) {
       final m = d.data();
       if (m == null) continue;
       if ('${m['accountUid'] ?? ''}'.isNotEmpty) continue; // already linked
       if ('${m['phone'] ?? ''}'.isEmpty) {
+        if (!realIds.contains(d.id)) continue; // a copy of a class student
         res.noPhone++;
         final c = clsOf(m);
         res.noPhoneList.add('${m['name'] ?? ''}${c.isEmpty ? '' : ' - $c'}');
@@ -15178,13 +15207,14 @@ class StudentAccounts {
       todo.add(d);
     }
     res.noPhoneList.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    // the same student saved more than once (same name), whole school only
+    // the same name in more than one class (or twice in one class); the
+    // copies in divided classes (1A - Section C) are not duplicates.
     if (ids == null) {
       final byName = <String, List<String>>{};
       final shownName = <String, String>{};
       for (final d in docs) {
         final m = d.data();
-        if (m == null) continue;
+        if (m == null || !realIds.contains(d.id)) continue;
         final raw = '${m['name'] ?? ''}'.trim();
         final key = raw.toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
         if (key.isEmpty) continue;
@@ -19395,6 +19425,74 @@ class _StudentsScreenState extends State<StudentsScreen> {
     );
   }
 
+  /// Download (Excel / Word / PDF) or print the students without a phone
+  /// number: one page / sheet for each class, with an empty column to write
+  /// the number in. [scope] says what was listed ("All classes", "Class 2C").
+  Widget _noPhoneReport(List<StudentInfo> students,
+      Map<String, SectionInfo> secById, String scope) {
+    final list = [
+      for (final s in students)
+        if (s.phoneText.isEmpty && secById.containsKey(s.sectionId)) s
+    ]..sort((a, b) {
+      final c = secById[a.sectionId]!
+          .label
+          .toLowerCase()
+          .compareTo(secById[b.sectionId]!.label.toLowerCase());
+      return c != 0
+          ? c
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    if (list.isEmpty) return const SizedBox.shrink();
+    List<_DrTable> tables() {
+      final groups = <String, List<StudentInfo>>{};
+      for (final s in list) {
+        final x = secById[s.sectionId]!;
+        groups
+            .putIfAbsent(SectionInfo.code(x.form, x.classKey), () => [])
+            .add(s);
+      }
+      return [
+        for (final e in groups.entries)
+          _DrTable(
+            title: 'Class ${e.key}',
+            headers: const ['No.', 'Student name', 'Class', 'Phone number'],
+            rows: [
+              for (var i = 0; i < e.value.length; i++)
+                [
+                  '${i + 1}',
+                  e.value[i].name,
+                  secById[e.value[i].sectionId]!.fullName,
+                  '',
+                ]
+            ],
+            weights: const [1, 6, 3, 4],
+            left: const {1},
+            text: const {1, 2, 3},
+            notes: [
+              '${e.value.length} student${e.value.length == 1 ? '' : 's'} '
+                  'without a phone number'
+            ],
+          ),
+      ];
+    }
+
+    final period =
+        'Students without a phone number   |   $scope   |   ${list.length} in total'
+        '   |   Date: ${DateFormat('d MMM yyyy').format(DateTime.now())}';
+    const title = 'STUDENTS WITHOUT PHONE NUMBER';
+    return _ReportMenuButton(
+      label: 'Download / print',
+      fileName: () => _safeFile(
+          'Students-without-phone-${scope.replaceAll(' ', '-')}'),
+      build: () async =>
+          DailyAttendanceReport.pdf(tables(), period, title: title),
+      buildXlsx: () async =>
+          DailyAttendanceReport.xlsx(tables(), period, title: title),
+      buildDocx: () async =>
+          DailyAttendanceReport.docx(tables(), period, title: title),
+    );
+  }
+
 // Totals page: whole school, each form and each class. Tap a form or a
 // class (or "Show all students") to open the list of students.
   Widget _summary(List<SectionInfo> secs, List<StudentInfo> visible) {
@@ -19464,6 +19562,8 @@ class _StudentsScreenState extends State<StudentsScreen> {
                 stat(Icons.people_alt_outlined, '${visible.length} Students'),
                 if (noPhone > 0)
                   stat(Icons.phone_disabled_outlined, '$noPhone without phone'),
+                if (noPhone > 0)
+                  _noPhoneReport(visible, secById, 'All classes'),
               ]),
             ),
           ),
@@ -19663,6 +19763,14 @@ class _StudentsScreenState extends State<StudentsScreen> {
                           '${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}',
                       style:
                       const TextStyle(fontSize: 12, color: Colors.black54)),
+                ),
+              ),
+            if (listMode && shown.any((x) => x.phoneText.isEmpty))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _noPhoneReport(shown, secById, filterTitle),
                 ),
               ),
             Expanded(
@@ -30588,6 +30696,7 @@ class _ReportMenuButton extends StatefulWidget {
   final String Function() fileName;
   final bool enabled;
   final bool iconOnly;
+  final String label;
   const _ReportMenuButton({
     required this.build,
     this.buildXlsx,
@@ -30595,6 +30704,7 @@ class _ReportMenuButton extends StatefulWidget {
     required this.fileName,
     this.enabled = true,
     this.iconOnly = false,
+    this.label = 'Report',
   });
 
   @override
@@ -30708,7 +30818,7 @@ class _ReportMenuButtonState extends State<_ReportMenuButton> {
         child: FilledButton.tonalIcon(
           onPressed: widget.enabled ? () {} : null,
           icon: const Icon(Icons.summarize, size: 18),
-          label: const Text('Report'),
+          label: Text(widget.label),
         ),
       ),
     );
