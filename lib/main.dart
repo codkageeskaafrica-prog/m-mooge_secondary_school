@@ -39850,10 +39850,89 @@ String _acOneLine(String s) =>
     s.replaceAll(RegExp(r'\s*\n\s*'), '  ').trim();
 
 // ---------------------------------------------------------------- Scheme of work
+
+/// A date without the time of day.
+DateTime _acDay(DateTime d) => DateTime(d.year, d.month, d.day);
+
+/// A leading "- ", "* " or "1. " of a typed topic line.
+final RegExp _acBullet = RegExp(r'^(?:[-•*]+|\d+[.)])\s+');
+
+/// Splits the topic of a scheme of work week into (topic, sub-topic).
+///  - "Grammar: Combining Sentences" -> topic Grammar, sub-topic Combining Sentences
+///  - a week with several topics ("A; B; C") gives one of them, by the day
+///    of the week the lesson is on.
+({String topic, String sub}) _acSplitTopic(
+    String raw, DateTime day, DateTime weekFrom) {
+  var t = raw.replaceAll(' (continued)', '').trim();
+  final parts = [
+    for (final x in t.split(RegExp(r';\s*')))
+      if (x.trim().isNotEmpty) x.trim()
+  ];
+  if (parts.length > 1) {
+    final off = day.difference(weekFrom).inDays.clamp(0, 6);
+    t = parts[(off * parts.length ~/ 7).clamp(0, parts.length - 1)];
+  }
+  final i = t.indexOf(':');
+  if (i > 0 && i < t.length - 1) {
+    return (topic: t.substring(0, i).trim(), sub: t.substring(i + 1).trim());
+  }
+  return (topic: t, sub: '');
+}
+
+/// Saved schemes of work (Firestore: schemesOfWork/{id}); the Lesson plan
+/// reads them to fill the topic of a date. [cache] keeps what was saved in
+/// this session in case the online save is not allowed.
+class _AcademicStore {
+  static final Map<String, Map<String, dynamic>> cache = {};
+
+  /// The week (a saved row) of a scheme of [form] / [subject] that covers
+  /// [day] (yyyy-MM-dd); the person's own scheme comes first.
+  static Future<Map<String, dynamic>?> find(
+      String form, String subject, String day) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final all = <Map<String, dynamic>>[];
+    try {
+      final q = await FirebaseFirestore.instance
+          .collection('schemesOfWork')
+          .where('form', isEqualTo: form)
+          .where('subject', isEqualTo: subject)
+          .get();
+      for (final d in q.docs) {
+        all.add({...d.data(), 'id': d.id});
+      }
+    } catch (_) {}
+    for (final m in cache.values) {
+      if (m['form'] == form &&
+          m['subject'] == subject &&
+          !all.any((x) => x['id'] == m['id'])) {
+        all.add(m);
+      }
+    }
+    all.sort((a, b) => ('${b['teacherId']}' == uid ? 1 : 0)
+        .compareTo('${a['teacherId']}' == uid ? 1 : 0));
+    for (final m in all) {
+      final rows = m['rows'];
+      if (rows is! List) continue;
+      for (final r in rows) {
+        if (r is Map &&
+            '${r['from']}'.compareTo(day) <= 0 &&
+            '${r['to']}'.compareTo(day) >= 0) {
+          return {...Map<String, dynamic>.from(r), 'teacher': m['teacherName']};
+        }
+      }
+    }
+    return null;
+  }
+}
+
 class _SowRow {
+  final String term;
+  final DateTime from; // first day of the week
+  DateTime get to => from.add(const Duration(days: 6));
   final TextEditingController week, topic, objectives, activities, resources,
       assessment;
-  _SowRow(String w, String t, String o, String a, String r, String s)
+  _SowRow(this.term, this.from, String w, String t, String o, String a, String r,
+      String s)
       : week = TextEditingController(text: w),
         topic = TextEditingController(text: t),
         objectives = TextEditingController(text: o),
@@ -39883,7 +39962,14 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   @override
   bool get wantKeepAlive => true;
 
-  static const _terms = ['Term 1', 'Term 2', 'Term 3'];
+  // The school year has two terms (about 43 weeks in all).
+  static const _terms = ['Term 1', 'Term 2', 'Both terms'];
+  static int _defaultWeeks(String t) =>
+      t == 'Term 1' ? 21 : (t == 'Term 2' ? 22 : 43);
+  bool get _both => _term == 'Both terms';
+  // the term setting the shown rows were generated with
+  String _genTerm = 'Term 1';
+  bool get _genBoth => _genTerm == 'Both terms';
   static const _objectives = [
     'Explain the key ideas of {t}.',
     'Apply {t} to solve simple problems and examples.',
@@ -39911,12 +39997,38 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   String? _form, _subject;
   String _term = 'Term 1';
-  int _weeks = 12;
+  int _weeks = 21;
   bool _revision = true;
   String? _error;
   final _teacher = TextEditingController();
   final _topics = TextEditingController();
   final List<_SowRow> _rows = [];
+  DateTime _start1 = _acDay(DateTime.now()); // first day of week 1
+  DateTime? _start2; // Term 2 start (null = 4 weeks after Term 1 ends)
+  String? _genForm, _genSubject; // what the shown rows were made for
+
+  DateTime get _start2Shown =>
+      _start2 ?? _start1.add(Duration(days: (((_weeks + 1) ~/ 2) + 4) * 7));
+
+  static final _short = DateFormat('d MMM');
+  String _range(_SowRow r) => '${_short.format(r.from)} - ${_short.format(r.to)}';
+
+  Future<void> _pickStart(int which) async {
+    final p = await showDatePicker(
+      context: context,
+      initialDate: which == 1 ? _start1 : _start2Shown,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 800)),
+    );
+    if (p == null || !mounted) return;
+    setState(() {
+      if (which == 1) {
+        _start1 = _acDay(p);
+      } else {
+        _start2 = _acDay(p);
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -39940,7 +40052,8 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   void _generate() {
     final topics = [
       for (final l in _topics.text.split('\n'))
-        if (l.trim().isNotEmpty) l.trim()
+        if (l.trim().replaceFirst(_acBullet, '').isNotEmpty)
+          l.trim().replaceFirst(_acBullet, '')
     ];
     if (_form == null || _subject == null) {
       setState(() => _error = 'Pick the form and the subject.');
@@ -39950,11 +40063,41 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       setState(() => _error = 'Write at least one topic (one topic per line).');
       return;
     }
-    final w = _revision && _weeks > 1 ? _weeks - 1 : _weeks;
+    // the weeks of the chosen term(s); the last week of each term can be
+    // a revision and test week
+    final segs = _both
+        ? [('Term 1', (_weeks + 1) ~/ 2), ('Term 2', _weeks ~/ 2)]
+        : [(_term, _weeks)];
+    final slots = <(int, String, bool, DateTime)>[];
+    var wk = 0;
+    for (var g = 0; g < segs.length; g++) {
+      final sg = segs[g];
+      final st = g == 0 ? _start1 : _start2Shown;
+      final rev = _revision && sg.$2 > 1;
+      for (var k = 0; k < sg.$2; k++) {
+        wk++;
+        slots.add((wk, sg.$1, rev && k == sg.$2 - 1,
+        st.add(Duration(days: 7 * k))));
+      }
+    }
+    final w = slots.where((x) => !x.$3).length;
     final n = topics.length;
     final fresh = <_SowRow>[];
-    var lastIdx = -1, occ = 0;
-    for (var i = 0; i < w; i++) {
+    var lastIdx = -1, occ = 0, i = 0;
+    for (final sl in slots) {
+      if (sl.$3) {
+        fresh.add(_SowRow(
+          sl.$2,
+          sl.$4,
+          '${sl.$1}',
+          'Revision and end of ${sl.$2} assessment',
+          'Revise the topics taught in the term and be assessed on them.',
+          'Revision exercises, question and answer, end of term test.',
+          'Past papers, revision notes, exercise books',
+          'End of term test and feedback',
+        ));
+        continue;
+      }
       String topic;
       if (n >= w) {
         // more topics than weeks: several topics share a week
@@ -39974,23 +40117,16 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       }
       final base = topic.replaceAll(' (continued)', '');
       fresh.add(_SowRow(
-        '${i + 1}',
+        sl.$2,
+        sl.$4,
+        '${sl.$1}',
         topic,
         _fill(_objectives, occ, base),
         _fill(_activities, i, base),
         _fill(_resources, i, base),
         _fill(_assessment, i, base),
       ));
-    }
-    if (_revision && _weeks > 1) {
-      fresh.add(_SowRow(
-        '$_weeks',
-        'Revision and end of term assessment',
-        'Revise the topics taught in the term and be assessed on them.',
-        'Revision exercises, question and answer, end of term test.',
-        'Past papers, revision notes, exercise books',
-        'End of term test and feedback',
-      ));
+      i++;
     }
     setState(() {
       for (final r in _rows) {
@@ -39999,19 +40135,71 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       _rows
         ..clear()
         ..addAll(fresh);
+      _genTerm = _term;
+      _genForm = _form;
+      _genSubject = _subject;
       _error = null;
     });
+    _save(quiet: true); // so the Lesson plan can find it by date
+  }
+
+  /// Saves the scheme (Firestore: schemesOfWork) for the Lesson plan.
+  Future<void> _save({bool quiet = false}) async {
+    if (_rows.isEmpty || _genForm == null || _genSubject == null) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final id = _safeFile('${_genForm}_${_genSubject}_${_genTerm}_$uid');
+    final day = DateFormat('yyyy-MM-dd');
+    final data = <String, dynamic>{
+      'id': id,
+      'form': _genForm,
+      'subject': _genSubject,
+      'term': _genTerm,
+      'teacherId': uid,
+      'teacherName': _teacher.text.trim(),
+      'rows': [
+        for (final r in _rows)
+          {
+            'term': r.term,
+            'week': r.week.text.trim(),
+            'from': day.format(r.from),
+            'to': day.format(r.to),
+            'topic': r.topic.text.trim(),
+            'objectives': r.objectives.text.trim(),
+            'activities': r.activities.text.trim(),
+            'resources': r.resources.text.trim(),
+            'assessment': r.assessment.text.trim(),
+          }
+      ],
+    };
+    _AcademicStore.cache[id] = data;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await FirebaseFirestore.instance
+          .collection('schemesOfWork')
+          .doc(id)
+          .set({...data, 'updatedAt': FieldValue.serverTimestamp()});
+      if (!quiet) {
+        messenger.showSnackBar(
+            const SnackBar(content: Text('Scheme of work saved')));
+      }
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Could not save online: $e\n'
+              'It stays on this device until the app is closed.')));
+    }
   }
 
   String get _period =>
-      '$_form  |  $_subject  |  $_term'
+      '$_genForm  |  $_genSubject  |  $_genTerm'
           '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
 
   List<_DrTable> _tables() => [
     _DrTable(
-      title: 'Scheme of work - $_subject, $_form, $_term',
-      headers: const [
+      title: 'Scheme of work - $_genSubject, $_genForm, $_genTerm',
+      headers: [
+        if (_genBoth) 'Term',
         'Week',
+        'Dates',
         'Topic',
         'Objectives',
         'Teaching activities',
@@ -40021,7 +40209,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       rows: [
         for (final r in _rows)
           [
+            if (_genBoth) r.term,
             r.week.text,
+            _range(r),
             _acOneLine(r.topic.text),
             _acOneLine(r.objectives.text),
             _acOneLine(r.activities.text),
@@ -40029,11 +40219,13 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             _acOneLine(r.assessment.text),
           ]
       ],
-      weights: const [0.7, 2.2, 3.0, 3.0, 2.0, 2.0],
-      left: const {1, 2, 3, 4, 5},
-      text: const {1, 2, 3, 4, 5},
+      weights: _genBoth
+          ? const [0.9, 0.7, 1.5, 2.2, 3.0, 3.0, 2.0, 2.0]
+          : const [0.7, 1.5, 2.2, 3.0, 3.0, 2.0, 2.0],
+      left: _genBoth ? const {3, 4, 5, 6, 7} : const {2, 3, 4, 5, 6},
+      text: _genBoth ? const {0, 2, 3, 4, 5, 6, 7} : const {1, 2, 3, 4, 5, 6},
       notes: [
-        'Weeks: $_weeks   |   Topics: ${_rows.length} row(s)',
+        'Weeks: $_weeks   |   Rows: ${_rows.length}',
         if (_teacher.text.trim().isNotEmpty)
           'Teacher: ${_teacher.text.trim()}',
       ],
@@ -40052,9 +40244,10 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
         const SizedBox(height: 4),
         const Text(
-            'Choose the form, subject and term, type the topics (one per '
-                'line), then generate. You can edit every cell before you '
-                'download.',
+            'Choose the form, subject, term and start date, type the topics '
+                '(one per line), then generate. Every week gets its dates. '
+                'Edit any cell and press Save: the Lesson plan then fills '
+                'the topic from this scheme by date.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
         const SizedBox(height: 14),
         Wrap(spacing: 10, runSpacing: 10, children: [
@@ -40063,9 +40256,13 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
           _acDrop('Subject', _subject, subjects,
                   (v) => setState(() => _subject = v),
               width: 230),
-          _acDrop('Term', _term, _terms,
-                  (v) => setState(() => _term = v ?? 'Term 1'),
-              width: 140),
+          _acDrop('Term', _term, _terms, (v) {
+            final t = v ?? 'Term 1';
+            setState(() {
+              _term = t;
+              _weeks = _defaultWeeks(t); // Term 1: 21, Term 2: 22, both: 43
+            });
+          }, width: 150),
           SizedBox(
             width: 140,
             child: DropdownButtonFormField<int>(
@@ -40075,15 +40272,35 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
                   border: OutlineInputBorder(),
                   isDense: true),
               items: [
-                for (var i = 4; i <= 20; i++)
+                for (var i = 4; i <= 45; i++)
                   DropdownMenuItem(value: i, child: Text('$i weeks')),
               ],
-              onChanged: (v) => setState(() => _weeks = v ?? 12),
+              onChanged: (v) => setState(() => _weeks = v ?? _defaultWeeks(_term)),
             ),
           ),
         ]),
         const SizedBox(height: 10),
-        SizedBox(width: 400, child: _acField(_teacher, 'Teacher')),
+        Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(width: 400, child: _acField(_teacher, 'Teacher')),
+              OutlinedButton.icon(
+                onPressed: () => _pickStart(1),
+                icon: const Icon(Icons.calendar_today, size: 18),
+                label: Text(
+                    '${_both ? 'Term 1 starts' : 'Starts'} '
+                        '${DateFormat('EEE d MMM yyyy').format(_start1)}'),
+              ),
+              if (_both)
+                OutlinedButton.icon(
+                  onPressed: () => _pickStart(2),
+                  icon: const Icon(Icons.event, size: 18),
+                  label: Text('Term 2 starts '
+                      '${DateFormat('EEE d MMM yyyy').format(_start2Shown)}'),
+                ),
+            ]),
         const SizedBox(height: 10),
         _acField(_topics, 'Topics (one per line)',
             maxLines: 6,
@@ -40091,7 +40308,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
         SwitchListTile(
           dense: true,
           contentPadding: EdgeInsets.zero,
-          title: const Text('Last week is revision and end of term test',
+          title: const Text('Last week of each term is revision and end of term test',
               style: TextStyle(fontSize: 13)),
           value: _revision,
           onChanged: (v) => setState(() => _revision = v),
@@ -40108,10 +40325,16 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             label: Text(_rows.isEmpty ? 'Generate' : 'Generate again'),
           ),
           if (_rows.isNotEmpty)
+            OutlinedButton.icon(
+              onPressed: () => _save(),
+              icon: const Icon(Icons.save_outlined),
+              label: const Text('Save'),
+            ),
+          if (_rows.isNotEmpty)
             _ReportMenuButton(
               label: 'Download / print',
               fileName: () =>
-                  _safeFile('Scheme-of-work-$_subject-$_form-$_term'),
+                  _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
               build: () async => DailyAttendanceReport.pdf(
                   _tables(), _period,
                   title: 'SCHEME OF WORK'),
@@ -40129,6 +40352,27 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             child: Padding(
               padding: const EdgeInsets.all(12),
               child: Column(children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Wrap(spacing: 6, children: [
+                      if (_genBoth)
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(r.term,
+                              style: const TextStyle(
+                                  fontSize: 12, fontWeight: FontWeight.w700)),
+                        ),
+                      Chip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.event, size: 14),
+                        label: Text(_range(r),
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                    ]),
+                  ),
+                ),
                 Row(children: [
                   SizedBox(width: 90, child: _acField(r.week, 'Week')),
                   const SizedBox(width: 10),
@@ -40182,12 +40426,10 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
 
   String? _form, _subject;
   String _duration = '45';
-  DateTime _date = DateTime.now();
+  DateTime _date = _acDay(DateTime.now());
   bool _generated = false;
   String? _error;
   final _teacher = TextEditingController();
-  final _class = TextEditingController();
-  final _size = TextEditingController();
   final _topic = TextEditingController();
   final _subtopic = TextEditingController();
   final Map<String, TextEditingController> _c = {
@@ -40195,24 +40437,113 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   };
   final Map<String, String> _time = {};
 
+  List<SectionInfo> _allSecs = [];
+  SectionInfo? _cls; // the chosen class
+  int? _count; // students in the chosen class
+  bool _countErr = false;
+  String? _match; // where the topic came from
+
   @override
   void initState() {
     super.initState();
     _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
+    _loadSections();
   }
 
   @override
   void dispose() {
-    for (final c in [_teacher, _class, _size, _topic, _subtopic, ..._c.values]) {
+    for (final c in [_teacher, _topic, _subtopic, ..._c.values]) {
       c.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _loadSections() async {
+    try {
+      final q = await FirebaseFirestore.instance.collection('sections').get();
+      if (!mounted) return;
+      setState(() => _allSecs = [for (final d in q.docs) SectionInfo.fromDoc(d)]);
+    } catch (_) {}
+  }
+
+  /// The classes of the chosen form that this person is assigned to
+  /// (an administrator or a teacher with all sections sees every class).
+  List<SectionInfo> get _classes {
+    final f = _form;
+    if (f == null) return const [];
+    final scope = teacherScope.value;
+    if (_subject != null && !scope.allows(_subject!, f)) return const [];
+    final mine = scope.filterSections([
+      for (final s in _allSecs)
+        if (!s.isSub && s.form == f) s
+    ]);
+    return [...mine]..sort((a, b) => a.name.compareTo(b.name));
+  }
+
+  /// Counts the students of a class (the divided sections included).
+  Future<void> _loadCount(SectionInfo c) async {
+    setState(() {
+      _count = null;
+      _countErr = false;
+    });
+    try {
+      final ids = [
+        c.id,
+        for (final s in _allSecs)
+          if (s.isSub && s.form == c.form && s.classKey == c.name.toUpperCase())
+            s.id
+      ];
+      final q = await FirebaseFirestore.instance
+          .collection('students')
+          .where('sectionId', whereIn: ids.take(30).toList())
+          .get();
+      final seen = <String>{};
+      for (final d in q.docs) {
+        final n = '${d.data()['name'] ?? ''}'.trim().toLowerCase();
+        seen.add(n.isEmpty ? d.id : n); // a student saved twice counts once
+      }
+      if (!mounted || _cls?.id != c.id) return;
+      setState(() => _count = seen.length);
+    } catch (_) {
+      if (!mounted || _cls?.id != c.id) return;
+      setState(() => _countErr = true);
+    }
+  }
+
+  /// Fills the topic and sub-topic from the saved scheme of work week that
+  /// covers the chosen date.
+  Future<void> _autoTopic() async {
+    final f = _form, s = _subject;
+    if (f == null || s == null) return;
+    final d = _date;
+    final key = DateFormat('yyyy-MM-dd').format(d);
+    final row = await _AcademicStore.find(f, s, key);
+    if (!mounted || f != _form || s != _subject || d != _date) return;
+    setState(() {
+      if (row == null) {
+        _match = 'No saved scheme of work for $f $s covers '
+            '${DateFormat('d MMM yyyy').format(d)}. Write the topic yourself, '
+            'or generate and save the scheme in the Scheme of work tab.';
+        return;
+      }
+      final from = DateTime.tryParse('${row['from']}') ?? d;
+      final t = _acSplitTopic('${row['topic']}', d, from);
+      _topic.text = t.topic;
+      _subtopic.text = t.sub;
+      _match = 'From the scheme of work: ${row['term']}, week ${row['week']} '
+          '(${DateFormat('d MMM').format(from)} - '
+          '${DateFormat('d MMM').format(from.add(const Duration(days: 6)))}).';
+    });
   }
 
   void _generate() {
     final t = _topic.text.trim();
     if (_form == null || _subject == null) {
       setState(() => _error = 'Pick the form and the subject.');
+      return;
+    }
+    if (_cls == null) {
+      setState(() => _error = 'Pick the class.');
       return;
     }
     if (t.isEmpty) {
@@ -40286,15 +40617,14 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
         headers: const ['Item', 'Details'],
         rows: [
           ['Form / class',
-            '$_form${_class.text.trim().isEmpty ? '' : ' - ${_class.text.trim()}'}'],
+            '$_form${_cls == null ? '' : ' - ${_cls!.label}'}'],
           ['Subject', _subject ?? ''],
           ['Topic', _topic.text.trim()],
           if (_subtopic.text.trim().isNotEmpty)
             ['Sub-topic', _subtopic.text.trim()],
           ['Date', DateFormat('EEE d MMM yyyy').format(_date)],
           ['Duration', '$_duration minutes'],
-          if (_size.text.trim().isNotEmpty)
-            ['Number of students', _size.text.trim()],
+          if (_count != null) ['Number of students', '$_count'],
           if (_teacher.text.trim().isNotEmpty)
             ['Teacher', _teacher.text.trim()],
         ],
@@ -40323,7 +40653,9 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
       firstDate: DateTime(2020),
       lastDate: DateTime.now().add(const Duration(days: 400)),
     );
-    if (p != null && mounted) setState(() => _date = p);
+    if (p == null || !mounted) return;
+    setState(() => _date = _acDay(p));
+    _autoTopic();
   }
 
   @override
@@ -40338,17 +40670,27 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
         const SizedBox(height: 4),
         const Text(
-            'Enter the lesson details and the topic, then generate. The '
-                'plan is split into timed stages and you can edit every part '
-                'before you download.',
+            'Pick the form, subject, class and date: the topic and sub-topic '
+                'are filled from your saved scheme of work for that date. '
+                'Then generate; the plan is split into timed stages and you '
+                'can edit every part before you download.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
         const SizedBox(height: 14),
         Wrap(spacing: 10, runSpacing: 10, children: [
-          _acDrop('Form', _form, forms, (v) => setState(() => _form = v),
-              width: 160),
-          _acDrop('Subject', _subject, subjects,
-                  (v) => setState(() => _subject = v),
-              width: 230),
+          _acDrop('Form', _form, forms, (v) {
+            setState(() {
+              _form = v;
+              if (_cls != null && _cls!.form != v) {
+                _cls = null;
+                _count = null;
+              }
+            });
+            _autoTopic();
+          }, width: 160),
+          _acDrop('Subject', _subject, subjects, (v) {
+            setState(() => _subject = v);
+            _autoTopic();
+          }, width: 230),
           _acDrop('Duration (min)', _duration, _durations,
                   (v) => setState(() => _duration = v ?? '45'),
               width: 150),
@@ -40364,17 +40706,49 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
         const SizedBox(height: 10),
         Wrap(spacing: 10, runSpacing: 10, children: [
           SizedBox(width: 260, child: _acField(_teacher, 'Teacher')),
-          SizedBox(width: 160, child: _acField(_class, 'Class (e.g. 2C)')),
-          SizedBox(
-              width: 160,
-              child: _acField(_size, 'Number of students',
-                  type: TextInputType.number)),
+          _acDrop('Class', _cls?.label, [for (final c in _classes) c.label],
+                  (v) {
+                final c = _classes.where((x) => x.label == v).firstOrNull;
+                setState(() => _cls = c);
+                if (c != null) _loadCount(c);
+              }, width: 150),
+          if (_cls != null)
+            Chip(
+              avatar: const Icon(Icons.groups, size: 18),
+              label: Text(_countErr
+                  ? 'Students: could not load'
+                  : _count == null
+                  ? 'Counting students...'
+                  : 'Students: $_count'),
+            ),
         ]),
+        if (_form != null && _classes.isEmpty && _allSecs.isNotEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text('No class of this form is assigned to you.',
+                style: TextStyle(fontSize: 12, color: Colors.red)),
+          ),
         const SizedBox(height: 10),
         _acField(_topic, 'Topic', hint: 'e.g. Fractions'),
         const SizedBox(height: 10),
         _acField(_subtopic, 'Sub-topic (optional)',
             hint: 'e.g. Adding fractions with different denominators'),
+        if (_match != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(children: [
+              Expanded(
+                child: Text(_match!,
+                    style: const TextStyle(
+                        fontSize: 12, color: Colors.black54)),
+              ),
+              TextButton.icon(
+                onPressed: _autoTopic,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Fill again'),
+              ),
+            ]),
+          ),
         const SizedBox(height: 12),
         if (_error != null)
           Padding(
