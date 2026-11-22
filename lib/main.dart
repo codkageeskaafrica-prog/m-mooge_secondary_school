@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File, Platform;
@@ -8133,6 +8132,35 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
   FirebaseFirestore.instance.collection('presence').snapshots();
   Timer? _tick;
 
+  // class of every student who logged in / out: user id -> "2D - Section A"
+  // ('' = unknown). Read once for each person, not on every refresh.
+  final Map<String, String> _classOf = {};
+  final Set<String> _classAsked = {};
+  Map<String, String>? _secLabels;
+
+  Future<void> _loadClasses(Iterable<String> uids) async {
+    final need = [
+      for (final u in uids)
+        if (!_classOf.containsKey(u) && _classAsked.add(u)) u
+    ];
+    if (need.isEmpty) return;
+    _secLabels ??= await _sectionLabels();
+    final db = FirebaseFirestore.instance;
+    await Future.wait(need.map((uid) async {
+      var label = '';
+      try {
+        final u = (await db.collection('users').doc(uid).get()).data();
+        final sid = '${u?['studentId'] ?? ''}';
+        if (sid.isNotEmpty) {
+          final st = (await db.collection('students').doc(sid).get()).data();
+          label = _secLabels?['${st?['sectionId'] ?? ''}'] ?? '';
+        }
+      } catch (_) {}
+      _classOf[uid] = label;
+    }));
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
@@ -8173,6 +8201,11 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
     final tf = DateFormat('d MMM yyyy, HH:mm');
     final role = _role('${m['role'] ?? ''}');
     final signedOut = m['online'] != true;
+    // a student is shown with his / her class
+    final cls = '${m['role'] ?? ''}' == 'student'
+        ? (_classOf['${m['uid'] ?? ''}'] ?? '')
+        : '';
+    final classText = cls.isEmpty ? '' : ' - Class $cls';
     return ListTile(
       dense: true,
       contentPadding: EdgeInsets.zero,
@@ -8186,9 +8219,9 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
       title: Text('${m['name'] ?? ''}',
           style: const TextStyle(fontWeight: FontWeight.w600)),
       subtitle: Text(online
-          ? 'Online${role.isEmpty ? '' : ' - $role'}'
+          ? 'Online${role.isEmpty ? '' : ' - $role'}$classText'
           : '${signedOut ? 'Logged out' : 'Last seen'}'
-          '${role.isEmpty ? '' : ' - $role'}'),
+          '${role.isEmpty ? '' : ' - $role'}$classText'),
       trailing: Text(seen == null ? '...' : tf.format(seen), style: _hint),
     );
   }
@@ -8319,7 +8352,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
         final online = <(Map<String, dynamic>, DateTime?)>[];
         final out = <(Map<String, dynamic>, DateTime?)>[];
         for (final d in snap.data!.docs) {
-          final m = d.data();
+          final m = {...d.data(), 'uid': d.id};
           final seen = _time(m['lastSeen']);
           if (m['online'] == true && seen != null && seen.isAfter(cutoff)) {
             online.add((m, seen));
@@ -8331,6 +8364,16 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
         }
         online.sort((a, b) => '${a.$1['name']}'.compareTo('${b.$1['name']}'));
         out.sort((a, b) => b.$2!.compareTo(a.$2!));
+        // find the class of the students that are listed
+        final shownRows = _filter == 'in' ? online : out;
+        final stuUids = [
+          for (final p in shownRows)
+            if ('${p.$1['role'] ?? ''}' == 'student') '${p.$1['uid']}'
+        ];
+        if (stuUids.isNotEmpty) {
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => _loadClasses(stuUids));
+        }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -13250,14 +13293,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _signUpCard(AppSettings s) => _card('Sign up', Icons.person_add_alt_1, [
     SwitchListTile(
       contentPadding: EdgeInsets.zero,
-      title: const Text('Hide "Sign up" on the sign-in page'),
+      title: const Text('Allow "Sign up" on the sign-in page'),
       subtitle: const Text(
-          'When on, the "Don\'t have an account? Sign up" option is not shown, '
-              'so nobody can start creating an account from the sign-in page. '
-              'People who already have an account sign in as usual.',
+          'When on, people can create a new account with "Don\'t have an '
+              'account? Sign up". When OFF, Sign up is disabled: the option is '
+              'not shown and no new account can be created from the sign-in '
+              'page. People who already have an account sign in as usual.',
           style: _hint),
-      value: s.hideSignUp,
-      onChanged: _busy ? null : _setHideSignUp,
+      // ON = sign up allowed (the saved value is hideSignUp = false)
+      value: !s.hideSignUp,
+      onChanged: _busy ? null : (allow) => _setHideSignUp(!allow),
     ),
   ]);
 
@@ -15070,7 +15115,8 @@ class StudentAccountsResult {
 }
 
 /// Creates the login account of students: username = password = first phone
-/// number. The account is created on a SECOND Firebase app, so the person
+/// number (the next phone number when the first one is already the login of
+/// a different student). The account is created on a SECOND Firebase app, so the person
 /// who is adding the students stays signed in.
 class StudentAccounts {
   /// How many accounts are created at the same time. Every worker has its
@@ -15150,21 +15196,30 @@ class StudentAccounts {
               final r = await _one(
                   auth, db, d.id, m, secForm['${m['sectionId']}'] ?? '');
               if (r == 'shared') {
-                res.shared.add('${m['name']}');
+                // say WHY: only one number (add a second one to the student)
+                // or every number is already the login of another student
+                final nums = _phoneList(m['phones'], m['phone']);
+                res.shared.add('${m['name']} - ${nums.length <= 1 ? 'only 1 phone number, add a second one' : 'all ${nums.length} numbers are already used'}');
               } else {
                 res.created++;
               }
               fails = 0;
               break;
             } on FirebaseAuthException catch (e) {
-              if (e.code == 'too-many-requests' && attempt < 3) {
-                await Future.delayed(const Duration(seconds: 20));
-                continue;
+              if (e.code == 'too-many-requests') {
+                // Firebase allows about 100 NEW accounts per hour from one
+                // internet connection. Stop at once (waiting does not help
+                // for a long time) and say how many were created.
+                res.failed++;
+                res.error ??= 'Firebase allows only about 100 new accounts per '
+                    'hour from one internet connection. ${res.created} '
+                    'created now. Press Logins again after an hour to create '
+                    'the rest, or use the bulk script.';
+                stop = true;
+                break;
               }
               res.failed++;
-              res.error ??= e.code == 'too-many-requests'
-                  ? 'Firebase is limiting new accounts. Try again in a few minutes.'
-                  : (e.message ?? e.code);
+              res.error ??= (e.message ?? e.code);
               fails++;
               break;
             } catch (e) {
@@ -15186,9 +15241,38 @@ class StudentAccounts {
     return res;
   }
 
+  /// The login of one student. The username and password are the FIRST phone
+  /// number. When that number already belongs to the login of a DIFFERENT
+  /// student (the same number is saved for students of other classes), the
+  /// next phone number of this student is used instead, and so on. The phone
+  /// that is used becomes the first one of the student. When every number is
+  /// taken, the student shares the existing login (returns 'shared').
   static Future<String> _one(FirebaseAuth auth, FirebaseFirestore db, String id,
       Map<String, dynamic> m, String form) async {
-    final phone = '${m['phone']}';
+    final all = <String>[];
+    final raw = m['phones'];
+    if (raw is List) {
+      for (final x in raw) {
+        final t = '$x'.trim();
+        if (t.isNotEmpty && !all.contains(t)) all.add(t);
+      }
+    }
+    final first = '${m['phone'] ?? ''}'.trim();
+    if (first.isNotEmpty) {
+      all.remove(first);
+      all.insert(0, first);
+    }
+    for (final phone in all) {
+      final r = await _tryPhone(auth, db, id, m, form, phone, all);
+      if (r == 'ok') return 'ok';
+      // 'taken': another student uses this number, try the next one
+    }
+    return 'shared';
+  }
+
+  static Future<String> _tryPhone(FirebaseAuth auth, FirebaseFirestore db,
+      String id, Map<String, dynamic> m, String form, String phone,
+      List<String> all) async {
     final email = studentEmailFor(phone);
     UserCredential cred;
     var createdNew = false;
@@ -15202,7 +15286,7 @@ class StudentAccounts {
         cred = await auth.signInWithEmailAndPassword(
             email: email, password: phone);
       } on FirebaseAuthException {
-        return 'shared'; // that email belongs to something else
+        return 'taken'; // that email belongs to something else
       }
     }
     final user = cred.user!;
@@ -15211,10 +15295,16 @@ class StudentAccounts {
       if (!createdNew) {
         final ex = await uref.get();
         final sid = '${ex.data()?['studentId'] ?? ''}';
-        if (sid.isNotEmpty && sid != id) return 'shared'; // a sibling has it
+        if (sid.isNotEmpty && sid != id) return 'taken'; // another student
       }
       final batch = db.batch();
-      batch.update(db.collection('students').doc(id), {'accountUid': user.uid});
+      batch.update(db.collection('students').doc(id), {
+        'accountUid': user.uid,
+        // the phone that is the login is always the first phone
+        'phone': phone,
+        'phones': [phone, ...all.where((x) => x != phone)],
+        'username': phone,
+      });
       batch.set(uref, {
         'role': 'student',
         'name': '${m['name'] ?? ''}',
@@ -15263,7 +15353,7 @@ Future<void> runAccountCreation(BuildContext context,
                 ? 'Checking students...'
                 : '${v.$1} of ${v.$2} accounts'),
             const SizedBox(height: 4),
-            const Text('Username and password = first phone number.',
+            const Text('Username and password = first phone number\n(the next number if the first is used by another student).',
                 style: TextStyle(fontSize: 12, color: Colors.black54)),
           ]),
         ),
@@ -15306,7 +15396,7 @@ Future<void> runAccountCreation(BuildContext context,
           Text(text),
           if (r != null && r.shared.isNotEmpty) ...[
             const SizedBox(height: 12),
-            const Text('Same phone number as a linked student:',
+            const Text('Not created (phone number used by a linked student):',
                 style: TextStyle(fontWeight: FontWeight.bold)),
             for (final n in r.shared.take(15)) Text('\u2022 $n'),
             if (r.shared.length > 15) Text('... and ${r.shared.length - 15} more'),
@@ -18659,6 +18749,152 @@ class _StudentsScreenState extends State<StudentsScreen> {
     }
   }
 
+  /// How many students have a login account and how many do not: the whole
+  /// school, or one class (choose it in the list). Each student is counted
+  /// once, even when the same student is saved in a class and in a section.
+  Future<void> _showAccounts(
+      List<SectionInfo> secs, List<StudentInfo> all) async {
+    final secById = {for (final x in secs) x.id: x};
+    String code(StudentInfo st) {
+      final x = secById[st.sectionId]!;
+      return SectionInfo.code(x.form, x.classKey);
+    }
+
+    String key(StudentInfo st) =>
+        '${code(st)}|${st.name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ')}';
+
+    // one entry per person: the whole-class copy is preferred, and the person
+    // has an account when ANY of the copies has one
+    final person = <String, StudentInfo>{};
+    final hasAcc = <String, bool>{};
+    for (final st in all) {
+      final sec = secById[st.sectionId];
+      if (sec == null) continue;
+      final k = key(st);
+      hasAcc[k] = (hasAcc[k] ?? false) || st.accountUid.isNotEmpty;
+      final cur = person[k];
+      if (cur == null || (secById[cur.sectionId]!.isSub && !sec.isSub)) {
+        person[k] = st;
+      }
+    }
+    // classes in the order of the forms
+    int formIx(String c) {
+      final i = ExamService.forms.indexWhere((f) => c.startsWith(f.replaceAll(RegExp(r'[^0-9]'), '')));
+      return i < 0 ? 99 : i;
+    }
+
+    final classes = <String>{for (final st in person.values) code(st)}.toList()
+      ..sort((a, b) {
+        final c = formIx(a).compareTo(formIx(b));
+        return c != 0 ? c : a.compareTo(b);
+      });
+
+    var sel = 'All';
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
+        final list = [
+          for (final e in person.entries)
+            if (sel == 'All' || code(e.value) == sel) e
+        ];
+        final withAcc = list.where((e) => hasAcc[e.key] == true).length;
+        final without = list.length - withAcc;
+        Widget chip(String label, int n, Color c) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+              color: c.withOpacity(0.10),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.withOpacity(0.4))),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('$n',
+                style: TextStyle(
+                    fontSize: 20, fontWeight: FontWeight.w800, color: c)),
+            Text(label, style: const TextStyle(fontSize: 12)),
+          ]),
+        );
+        // rows of the table (all classes) or the students without account
+        final rows = <Widget>[];
+        if (sel == 'All') {
+          for (final c in classes) {
+            final inClass = person.entries.where((e) => code(e.value) == c);
+            final w = inClass.where((e) => hasAcc[e.key] == true).length;
+            final n = inClass.length;
+            rows.add(ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              onTap: () => setD(() => sel = c),
+              title: Text(c, style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text('$w with account  -  ${n - w} without account'),
+              trailing: Text('$n', style: const TextStyle(fontWeight: FontWeight.w700)),
+            ));
+          }
+        } else {
+          final miss = [
+            for (final e in list)
+              if (hasAcc[e.key] != true) e.value
+          ]..sort((a, b) => a.name.compareTo(b.name));
+          if (miss.isEmpty) {
+            rows.add(const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text('Every student of this class has an account.'),
+            ));
+          } else {
+            rows.add(const Padding(
+              padding: EdgeInsets.only(top: 4, bottom: 4),
+              child: Text('Students without an account',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+            ));
+            for (final st in miss) {
+              rows.add(ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: Text(st.name),
+                subtitle: Text(st.phoneText.isEmpty
+                    ? 'No phone number'
+                    : st.phoneText),
+              ));
+            }
+          }
+        }
+        return AlertDialog(
+          title: const Text('Student accounts'),
+          content: SizedBox(
+            width: 460,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              DropdownButton<String>(
+                isExpanded: true,
+                value: sel,
+                items: [
+                  const DropdownMenuItem(
+                      value: 'All', child: Text('All classes')),
+                  for (final c in classes)
+                    DropdownMenuItem(value: c, child: Text('Class $c')),
+                ],
+                onChanged: (v) => setD(() => sel = v ?? 'All'),
+              ),
+              const SizedBox(height: 10),
+              Wrap(spacing: 10, runSpacing: 8, children: [
+                chip('With account', withAcc, const Color(0xFF2E7D32)),
+                chip('Without account', without, const Color(0xFFC62828)),
+                chip('Total students', list.length, const Color(0xFF1565C0)),
+              ]),
+              const SizedBox(height: 8),
+              Flexible(
+                child: ListView(shrinkWrap: true, children: rows),
+              ),
+            ]),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close')),
+          ],
+        );
+      }),
+    );
+  }
+
   /// Fixes a list that was uploaded twice: a student of a divided class
   /// (1A-A) without a phone and the same name in the whole class (1A) with a
   /// phone. The phone moves to the original student, the copy is deleted.
@@ -19415,6 +19651,13 @@ class _StudentsScreenState extends State<StudentsScreen> {
             icon: Icons.key,
             color: const Color(0xFFEF6C00),
             onTap: () => runAccountCreation(context),
+          ),
+          _BarAction(
+            label: 'Accounts',
+            tooltip: 'How many students have a login account, by class',
+            icon: Icons.how_to_reg,
+            color: const Color(0xFF1565C0),
+            onTap: () => _showAccounts(secs, all),
           ),
           _BarAction(
             label: 'Merge',
@@ -35701,6 +35944,15 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _submit() async {
+    // Sign up disabled by the administrator: never create an account here
+    if (_signUp && _hideSignUp) {
+      setState(() {
+        _signUp = false;
+        _step = 0;
+        _error = 'Sign up is disabled. Please ask the administrator.';
+      });
+      return;
+    }
     if (_signUp && _step == 0) {
       _next();
       return;
@@ -37018,7 +37270,8 @@ class _AccountBadgeState extends State<AccountBadge> {
     ]),
   );
 
-  void _details(String name, String role, String email, TeacherInfo? t) {
+  void _details(String name, String role, String email, TeacherInfo? t,
+      {bool hideEmail = false}) {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -37033,7 +37286,7 @@ class _AccountBadgeState extends State<AccountBadge> {
           child: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               _row(Icons.badge_outlined, 'Role', role),
-              _row(Icons.email_outlined, 'Email', email),
+              if (!hideEmail) _row(Icons.email_outlined, 'Email', email),
               if (t != null) ...[
                 _row(Icons.phone_outlined, 'Phone', t.phone),
                 if (t.isTeaching || t.assignments.isNotEmpty) ...[
@@ -37080,9 +37333,17 @@ class _AccountBadgeState extends State<AccountBadge> {
             if (name.isEmpty) name = email.split('@').first;
             final role = t?.role ??
                 (p == null || p.legacy ? '' : UserProfile.roleLabel(p.role));
+            // Students sign in with a generated email (phone number) that
+            // should not be shown, so only their role is displayed.
+            final isStudent = p?.role == 'student' ||
+                email.endsWith('@$kStudentEmailDomain');
+            final subtitle = isStudent
+                ? (role.isEmpty ? 'Student' : role)
+                : (role.isEmpty ? email : '$role · $email');
             return InkWell(
               borderRadius: BorderRadius.circular(8),
-              onTap: () => _details(name, role, email, t),
+              onTap: () =>
+                  _details(name, role, email, t, hideEmail: isStudent),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 230),
                 child: Padding(
@@ -37097,7 +37358,7 @@ class _AccountBadgeState extends State<AccountBadge> {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                               fontSize: 13, fontWeight: FontWeight.w600)),
-                      Text(role.isEmpty ? email : '$role · $email',
+                      Text(subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 11)),
