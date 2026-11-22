@@ -39787,10 +39787,10 @@ class AcademicScreen extends StatelessWidget {
           Tab(icon: Icon(Icons.menu_book), text: 'Lesson plan'),
         ]),
       ),
-      body: const Center(
+      body: Center(
         child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: 900),
-          child: TabBarView(children: [
+          constraints: const BoxConstraints(maxWidth: 900),
+          child: TabBarView(children: const [
             SchemeOfWorkGenerator(),
             LessonPlanGenerator(),
           ]),
