@@ -40396,6 +40396,125 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   }
 }
 
+// ---------------------------------------------------------------- Lesson plan PDF (one page)
+/// The lesson plan as ONE A4 page: the lesson details are the header of the
+/// page, the timed plan is under it. A long plan is scaled down to fit.
+class LessonPlanReport {
+  static Future<Uint8List> pdf(List<(String, String)> details,
+      List<List<String>> plan, String planTitle, String period) async {
+    final doc = pw.Document();
+    final lb = schoolLogo.value.bytes;
+    final logo = lb == null ? null : pw.MemoryImage(lb);
+    const navy = PdfColor.fromInt(0xFF1F4E79);
+    String t(String s) => DailyAttendanceReport._t(s);
+    pw.Widget cell(String s,
+        {bool bold = false, PdfColor? bg, bool center = false}) =>
+        pw.Container(
+          color: bg,
+          padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 2.5),
+          alignment: center ? pw.Alignment.center : pw.Alignment.centerLeft,
+          child: pw.Text(t(s),
+              style: pw.TextStyle(
+                  fontSize: 9,
+                  fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
+        );
+
+    // header: the lesson details, two items per row
+    final head = <pw.TableRow>[];
+    for (var i = 0; i < details.length; i += 2) {
+      final a = details[i];
+      final b = i + 1 < details.length ? details[i + 1] : ('', '');
+      head.add(pw.TableRow(children: [
+        cell(a.$1, bold: true, bg: PdfColors.grey200),
+        cell(a.$2),
+        cell(b.$1, bold: true, bg: PdfColors.grey200),
+        cell(b.$2),
+      ]));
+    }
+    final width = PdfPageFormat.a4.width - 56;
+    doc.addPage(pw.Page(
+      pageFormat: PdfPageFormat.a4,
+      margin: const pw.EdgeInsets.all(28),
+      build: (ctx) => pw.FittedBox(
+        fit: pw.BoxFit.scaleDown,
+        alignment: pw.Alignment.topLeft,
+        child: pw.SizedBox(
+          width: width,
+          child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+            pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
+              if (logo != null) ...[
+                pw.Image(logo, height: 42),
+                pw.SizedBox(width: 10),
+              ],
+              pw.Expanded(
+                child: pw.Column(
+                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                    children: [
+                      pw.Text('LESSON PLAN',
+                          style: pw.TextStyle(
+                              fontSize: 17, fontWeight: pw.FontWeight.bold)),
+                      pw.SizedBox(height: 2),
+                      pw.Text(t(period),
+                          style: const pw.TextStyle(fontSize: 10)),
+                    ]),
+              ),
+            ]),
+            pw.SizedBox(height: 8),
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+              columnWidths: const {
+                0: pw.FlexColumnWidth(1.1),
+                1: pw.FlexColumnWidth(2.4),
+                2: pw.FlexColumnWidth(1.1),
+                3: pw.FlexColumnWidth(2.4),
+              },
+              children: head,
+            ),
+            pw.SizedBox(height: 8),
+            pw.Container(
+              width: double.infinity,
+              color: navy,
+              padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: pw.Text(t(planTitle),
+                  style: pw.TextStyle(
+                      color: PdfColors.white,
+                      fontSize: 11,
+                      fontWeight: pw.FontWeight.bold)),
+            ),
+            pw.SizedBox(height: 4),
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+              columnWidths: const {
+                0: pw.FlexColumnWidth(2.0),
+                1: pw.FlexColumnWidth(0.9),
+                2: pw.FlexColumnWidth(6.5),
+              },
+              children: [
+                pw.TableRow(children: [
+                  cell('Stage', bold: true, bg: PdfColors.grey300, center: true),
+                  cell('Time', bold: true, bg: PdfColors.grey300, center: true),
+                  cell('Content / activities',
+                      bold: true, bg: PdfColors.grey300, center: true),
+                ]),
+                for (var r = 0; r < plan.length; r++)
+                  pw.TableRow(children: [
+                    cell(plan[r][0],
+                        bg: r.isOdd ? PdfColors.grey100 : null),
+                    cell(plan[r][1],
+                        bg: r.isOdd ? PdfColors.grey100 : null, center: true),
+                    cell(plan[r][2],
+                        bg: r.isOdd ? PdfColors.grey100 : null),
+                  ]),
+              ],
+            ),
+          ]),
+        ),
+      ),
+    ));
+    return Uint8List.fromList(await doc.save());
+  }
+}
+
 // ---------------------------------------------------------------- Lesson plan
 class LessonPlanGenerator extends StatefulWidget {
   const LessonPlanGenerator({super.key});
@@ -40609,42 +40728,42 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   String get _period =>
       '$_form  |  $_subject  |  ${DateFormat('EEE d MMM yyyy').format(_date)}';
 
-  List<_DrTable> _tables() {
-    String v(String k) => _acOneLine(_c[k]!.text);
-    return [
-      _DrTable(
-        title: 'Lesson details',
-        headers: const ['Item', 'Details'],
-        rows: [
-          ['Form / class',
-            '$_form${_cls == null ? '' : ' - ${_cls!.label}'}'],
-          ['Subject', _subject ?? ''],
-          ['Topic', _topic.text.trim()],
-          if (_subtopic.text.trim().isNotEmpty)
-            ['Sub-topic', _subtopic.text.trim()],
-          ['Date', DateFormat('EEE d MMM yyyy').format(_date)],
-          ['Duration', '$_duration minutes'],
-          if (_count != null) ['Number of students', '$_count'],
-          if (_teacher.text.trim().isNotEmpty)
-            ['Teacher', _teacher.text.trim()],
-        ],
-        weights: const [1.4, 5],
-        left: const {0, 1},
-        text: const {0, 1},
-      ),
-      _DrTable(
-        title: 'Lesson plan - ${_topic.text.trim()}',
-        headers: const ['Stage', 'Time', 'Content / activities'],
-        rows: [
-          for (final s in _sections)
-            [s.$2, _time[s.$1] ?? '-', v(s.$1)],
-        ],
-        weights: const [2.0, 0.9, 6.5],
-        left: const {0, 2},
-        text: const {0, 1, 2},
-      ),
-    ];
-  }
+  /// The lesson details (the header of the page).
+  List<(String, String)> _details() => [
+    ('Form / class', '$_form${_cls == null ? '' : ' - ${_cls!.label}'}'),
+    ('Subject', _subject ?? ''),
+    ('Topic', _topic.text.trim()),
+    ('Sub-topic', _subtopic.text.trim().isEmpty ? '-' : _subtopic.text.trim()),
+    ('Date', DateFormat('EEE d MMM yyyy').format(_date)),
+    ('Duration', '$_duration minutes'),
+    ('Students', _count == null ? '-' : '$_count'),
+    ('Teacher', _teacher.text.trim().isEmpty ? '-' : _teacher.text.trim()),
+  ];
+
+  /// Stage / time / content of every part of the plan.
+  List<List<String>> _planRows({bool oneLine = false}) => [
+    for (final s in _sections)
+      [
+        s.$2,
+        _time[s.$1] ?? '-',
+        oneLine ? _acOneLine(_c[s.$1]!.text) : _c[s.$1]!.text.trim(),
+      ]
+  ];
+
+  /// Excel and Word: ONE table, the details first, then the plan.
+  List<_DrTable> _tables() => [
+    _DrTable(
+      title: 'Lesson plan - ${_topic.text.trim()}',
+      headers: const ['Stage', 'Time', 'Content / activities'],
+      rows: [
+        for (final d in _details()) [d.$1, '', d.$2],
+        ..._planRows(oneLine: true),
+      ],
+      weights: const [2.0, 0.9, 6.5],
+      left: const {0, 2},
+      text: const {0, 1, 2},
+    ),
+  ];
 
   Future<void> _pickDate() async {
     final p = await showDatePicker(
@@ -40766,9 +40885,8 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
               label: 'Download / print',
               fileName: () => _safeFile(
                   'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
-              build: () async => DailyAttendanceReport.pdf(
-                  _tables(), _period,
-                  title: 'LESSON PLAN'),
+              build: () async => LessonPlanReport.pdf(_details(), _planRows(),
+                  'Lesson plan - ${_topic.text.trim()}', _period),
               buildXlsx: () async => DailyAttendanceReport.xlsx(
                   _tables(), _period,
                   title: 'LESSON PLAN'),
