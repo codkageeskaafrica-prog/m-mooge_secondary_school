@@ -15110,6 +15110,8 @@ String cleanStudentNo(String raw) =>
 class StudentAccountsResult {
   int created = 0, noPhone = 0, failed = 0;
   final shared = <String>[]; // phone already used by a linked brother / sister
+  final noPhoneList = <String>[]; // "Name - Class" of students without a phone
+  final duplicates = <String>[]; // students that are saved twice (same name)
   String? error;
   bool cancelled = false;
 }
@@ -15155,15 +15157,43 @@ class StudentAccounts {
       }
     } catch (_) {}
     final todo = <DocumentSnapshot<Map<String, dynamic>>>[];
+    final classOf = await _sectionLabels();
+    String clsOf(Map<String, dynamic> m) =>
+        classOf['${m['sectionId'] ?? ''}'] ?? '';
     for (final d in docs) {
       final m = d.data();
       if (m == null) continue;
       if ('${m['accountUid'] ?? ''}'.isNotEmpty) continue; // already linked
       if ('${m['phone'] ?? ''}'.isEmpty) {
         res.noPhone++;
+        final c = clsOf(m);
+        res.noPhoneList.add('${m['name'] ?? ''}${c.isEmpty ? '' : ' - $c'}');
         continue;
       }
       todo.add(d);
+    }
+    res.noPhoneList.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    // the same student saved more than once (same name), whole school only
+    if (ids == null) {
+      final byName = <String, List<String>>{};
+      final shownName = <String, String>{};
+      for (final d in docs) {
+        final m = d.data();
+        if (m == null) continue;
+        final raw = '${m['name'] ?? ''}'.trim();
+        final key = raw.toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+        if (key.isEmpty) continue;
+        shownName.putIfAbsent(key, () => raw);
+        final c = clsOf(m);
+        byName.putIfAbsent(key, () => []).add(c.isEmpty ? '?' : c);
+      }
+      for (final e in byName.entries) {
+        if (e.value.length < 2) continue;
+        res.duplicates.add(
+            '${shownName[e.key]} - ${e.value.length} times (${e.value.join(', ')})');
+      }
+      res.duplicates
+          .sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
     }
     if (todo.isEmpty) return res;
     // Students with the same phone number (brothers / sisters) are done one
@@ -15391,17 +15421,43 @@ Future<void> runAccountCreation(BuildContext context,
     context: context,
     builder: (ctx) => AlertDialog(
       title: const Text('Student logins'),
-      content: SingleChildScrollView(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(text),
-          if (r != null && r.shared.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            const Text('Not created (phone number used by a linked student):',
-                style: TextStyle(fontWeight: FontWeight.bold)),
-            for (final n in r.shared.take(15)) Text('\u2022 $n'),
-            if (r.shared.length > 15) Text('... and ${r.shared.length - 15} more'),
-          ],
-        ]),
+      content: SizedBox(
+        width: 520,
+        height: 420,
+        child: Builder(builder: (_) {
+          // (text, isHeader): one scrolling list, built only as it is seen
+          final items = <(String, bool)>[
+            (text, false),
+            if (r != null && r.shared.isNotEmpty) ...[
+              ('Not created (phone number used by a linked student):', true),
+              for (final n in r.shared) ('\u2022 $n', false),
+            ],
+            if (r != null && r.noPhoneList.isNotEmpty) ...[
+              ('Students without a phone number (${r.noPhoneList.length}):',
+              true),
+              for (final n in r.noPhoneList) ('\u2022 $n', false),
+            ],
+            if (r != null && r.duplicates.isNotEmpty) ...[
+              ('Duplicate students - same name saved more than once '
+                  '(${r.duplicates.length}):',
+              true),
+              for (final n in r.duplicates) ('\u2022 $n', false),
+            ],
+          ];
+          return ListView.builder(
+            itemCount: items.length,
+            itemBuilder: (_, i) {
+              final it = items[i];
+              return Padding(
+                padding: EdgeInsets.only(top: it.$2 ? 14 : (i == 0 ? 0 : 2)),
+                child: Text(it.$1,
+                    style: it.$2
+                        ? const TextStyle(fontWeight: FontWeight.bold)
+                        : null),
+              );
+            },
+          );
+        }),
       ),
       actions: [
         FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
