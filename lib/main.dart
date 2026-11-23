@@ -40257,8 +40257,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
         : (_weeks + 1) ~/ 2;
   }
 
-  /// The start dates and the weeks of the term(s) from Settings > Academic.
-  void _applyTermDefaults(String t) {
+  /// The start dates of the term(s): only from Settings > Academic (today
+  /// is used for a term whose date is not set there yet).
+  void _syncStarts(String t) {
     final s = appSettings.value;
     DateTime? day(String v) {
       final d = DateTime.tryParse(v);
@@ -40266,12 +40267,20 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
     }
 
     final a = day(s.term1Start), b = day(s.term2Start);
-    if (t == 'Term 2') {
-      if (b != null) _start1 = b;
-    } else if (a != null) {
-      _start1 = a;
-    }
+    _start1 = (t == 'Term 2' ? b : a) ?? _acDay(DateTime.now());
     _start2 = t == 'Both terms' ? b : null;
+  }
+
+  /// True when a start date the chosen term(s) need is not set in Settings.
+  bool get _startsMissing {
+    final s = appSettings.value;
+    return (_term != 'Term 2' && s.term1Start.isEmpty) ||
+        (_term != 'Term 1' && s.term2Start.isEmpty);
+  }
+
+  /// The start dates and the weeks of the term(s) from Settings > Academic.
+  void _applyTermDefaults(String t) {
+    _syncStarts(t);
     _weeks = _defaultWeeks(t);
   }
   bool get _both => _term == 'Both terms';
@@ -40332,23 +40341,6 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   static final _short = DateFormat('d MMM');
   String _range(_SowRow r) => '${_short.format(r.from)} - ${_short.format(r.to)}';
-
-  Future<void> _pickStart(int which) async {
-    final p = await showDatePicker(
-      context: context,
-      initialDate: which == 1 ? _start1 : _start2Shown,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now().add(const Duration(days: 800)),
-    );
-    if (p == null || !mounted) return;
-    setState(() {
-      if (which == 1) {
-        _start1 = _acDay(p);
-      } else {
-        _start2 = _acDay(p);
-      }
-    });
-  }
 
   @override
   void initState() {
@@ -40411,6 +40403,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       setState(() => _error = 'Write at least one topic (one topic per line).');
       return;
     }
+    _syncStarts(_term); // the dates may have been changed in Settings
     // the weeks of the chosen term(s); the last week of each term can be
     // a revision and test week
     final segs = _both
@@ -40594,8 +40587,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
         const SizedBox(height: 4),
         const Text(
-            'Choose the form, subject, term and start date, type the topics '
-                '(one per line), then generate. Every week gets its dates. '
+            'Choose the form, subject and term, type the topics (one per '
+                'line), then generate. The weeks and their dates come from '
+                'Settings > Academic. '
                 'Edit any cell and press Save: the Lesson plan then fills '
                 'the topic from this scheme by date.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
@@ -40630,27 +40624,15 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
           ),
         ]),
         const SizedBox(height: 10),
-        Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              SizedBox(width: 400, child: _acField(_teacher, 'Teacher')),
-              OutlinedButton.icon(
-                onPressed: () => _pickStart(1),
-                icon: const Icon(Icons.calendar_today, size: 18),
-                label: Text(
-                    '${_both ? 'Term 1 starts' : 'Starts'} '
-                        '${DateFormat('EEE d MMM yyyy').format(_start1)}'),
-              ),
-              if (_both)
-                OutlinedButton.icon(
-                  onPressed: () => _pickStart(2),
-                  icon: const Icon(Icons.event, size: 18),
-                  label: Text('Term 2 starts '
-                      '${DateFormat('EEE d MMM yyyy').format(_start2Shown)}'),
-                ),
-            ]),
+        SizedBox(width: 400, child: _acField(_teacher, 'Teacher')),
+        if (_startsMissing)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+                'The term start date is not set yet (Settings > Academic), '
+                    'so the weeks start from today.',
+                style: TextStyle(fontSize: 11.5, color: Colors.orange)),
+          ),
         const SizedBox(height: 10),
         const Text('Days I teach',
             style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
