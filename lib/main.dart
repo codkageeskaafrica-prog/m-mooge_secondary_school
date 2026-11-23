@@ -25009,7 +25009,8 @@ class DailyAttendanceReport {
 
   // ---------------- PDF (and Print) ----------------
   static Future<Uint8List> pdf(List<_DrTable> tables, String period,
-      {String title = 'DAILY ATTENDANCE REPORT'}) async {
+      {String title = 'DAILY ATTENDANCE REPORT',
+        bool singleSheet = false}) async {
     final doc = pw.Document();
     final lb = schoolLogo.value.bytes;
     final logo = lb == null ? null : pw.MemoryImage(lb);
@@ -25028,83 +25029,109 @@ class DailyAttendanceReport {
                       : pw.FontWeight.normal,
                   color: color)),
         );
-    for (final tb in tables) {
+    // Logo + title + period: on every page, or once at the top when the whole
+    // report is put on a single sheet.
+    pw.Widget heading() =>
+        pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
+          if (logo != null) ...[
+            pw.Image(logo, height: 46),
+            pw.SizedBox(width: 10),
+          ],
+          pw.Expanded(
+            child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text(title,
+                      style: pw.TextStyle(
+                          fontSize: 17, fontWeight: pw.FontWeight.bold)),
+                  pw.SizedBox(height: 2),
+                  pw.Text(_t(period), style: const pw.TextStyle(fontSize: 10)),
+                ]),
+          ),
+        ]);
+    // Title band, table and notes of ONE table.
+    List<pw.Widget> tableBody(_DrTable tb) => [
+      pw.Container(
+        width: double.infinity,
+        color: navy,
+        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        child: pw.Text(_t(tb.title),
+            style: pw.TextStyle(
+                color: PdfColors.white,
+                fontSize: 12,
+                fontWeight: pw.FontWeight.bold)),
+      ),
+      pw.SizedBox(height: 6),
+      pw.Table(
+        border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+        columnWidths: {
+          for (var i = 0; i < tb.weights.length; i++)
+            i: pw.FlexColumnWidth(tb.weights[i]),
+        },
+        children: [
+          pw.TableRow(children: [
+            for (var c = 0; c < tb.headers.length; c++)
+              cell(tb.headers[c], tb.left.contains(c), head: true),
+          ]),
+          for (var r = 0; r < tb.rows.length; r++)
+            pw.TableRow(children: [
+              for (var c = 0; c < tb.rows[r].length; c++)
+                cell(tb.rows[r][c], tb.left.contains(c),
+                    zebra: r.isOdd,
+                    color: tb.rows[r][c] == 'Absent'
+                        ? PdfColors.red800
+                        : (tb.rows[r][c] == 'Present'
+                        ? PdfColors.green800
+                        : (tb.rows[r][c] == 'Leave'
+                        ? PdfColors.blue800
+                        : null))),
+            ]),
+        ],
+      ),
+      pw.SizedBox(height: 8),
+      for (final n in tb.notes)
+        pw.Padding(
+          padding: const pw.EdgeInsets.only(top: 2),
+          child: pw.Text(_t(n),
+              style: pw.TextStyle(
+                  fontSize: 10, fontWeight: pw.FontWeight.bold)),
+        ),
+    ];
+    if (singleSheet) {
+      // ONE continuous document: heading once, then every table one after
+      // the other (a new page starts only when the page is really full).
       doc.addPage(pw.MultiPage(
         pageFormat: PdfPageFormat.a4,
         margin: const pw.EdgeInsets.all(28),
         build: (ctx) => [
-          pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
-            if (logo != null) ...[
-              pw.Image(logo, height: 46),
-              pw.SizedBox(width: 10),
-            ],
-            pw.Expanded(
-              child: pw.Column(
-                  crossAxisAlignment: pw.CrossAxisAlignment.start,
-                  children: [
-                    pw.Text(title,
-                        style: pw.TextStyle(
-                            fontSize: 17, fontWeight: pw.FontWeight.bold)),
-                    pw.SizedBox(height: 2),
-                    pw.Text(_t(period), style: const pw.TextStyle(fontSize: 10)),
-                  ]),
-            ),
-          ]),
+          heading(),
           pw.SizedBox(height: 10),
-          pw.Container(
-            width: double.infinity,
-            color: navy,
-            padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-            child: pw.Text(_t(tb.title),
-                style: pw.TextStyle(
-                    color: PdfColors.white,
-                    fontSize: 12,
-                    fontWeight: pw.FontWeight.bold)),
-          ),
-          pw.SizedBox(height: 6),
-          pw.Table(
-            border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
-            columnWidths: {
-              for (var i = 0; i < tb.weights.length; i++)
-                i: pw.FlexColumnWidth(tb.weights[i]),
-            },
-            children: [
-              pw.TableRow(children: [
-                for (var c = 0; c < tb.headers.length; c++)
-                  cell(tb.headers[c], tb.left.contains(c), head: true),
-              ]),
-              for (var r = 0; r < tb.rows.length; r++)
-                pw.TableRow(children: [
-                  for (var c = 0; c < tb.rows[r].length; c++)
-                    cell(tb.rows[r][c], tb.left.contains(c),
-                        zebra: r.isOdd,
-                        color: tb.rows[r][c] == 'Absent'
-                            ? PdfColors.red800
-                            : (tb.rows[r][c] == 'Present'
-                            ? PdfColors.green800
-                            : (tb.rows[r][c] == 'Leave'
-                            ? PdfColors.blue800
-                            : null))),
-                ]),
-            ],
-          ),
-          pw.SizedBox(height: 8),
-          for (final n in tb.notes)
-            pw.Padding(
-              padding: const pw.EdgeInsets.only(top: 2),
-              child: pw.Text(_t(n),
-                  style: pw.TextStyle(
-                      fontSize: 10, fontWeight: pw.FontWeight.bold)),
-            ),
+          for (var i = 0; i < tables.length; i++) ...[
+            if (i > 0) pw.SizedBox(height: 16),
+            ...tableBody(tables[i]),
+          ],
         ],
       ));
+    } else {
+      for (final tb in tables) {
+        doc.addPage(pw.MultiPage(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(28),
+          build: (ctx) => [
+            heading(),
+            pw.SizedBox(height: 10),
+            ...tableBody(tb),
+          ],
+        ));
+      }
     }
     return Uint8List.fromList(await doc.save());
   }
 
   // ---------------- Excel ----------------
   static Uint8List xlsx(List<_DrTable> tables, String period,
-      {String title = 'DAILY ATTENDANCE REPORT'}) {
+      {String title = 'DAILY ATTENDANCE REPORT',
+        bool singleSheet = false}) {
     const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     String col(int i) {
       var n = i + 1;
@@ -25141,8 +25168,15 @@ class DailyAttendanceReport {
 
     final sheets = <String>[];
     final names = <String>[];
-    for (final tb in tables) {
-      final cols = tb.headers.length;
+    // Normal: one worksheet per table. Single sheet: every table stacked on
+    // ONE worksheet (title once at the top, a blank row between tables).
+    final groups = singleSheet && tables.isNotEmpty
+        ? <List<_DrTable>>[tables]
+        : <List<_DrTable>>[
+      for (final t in tables) [t]
+    ];
+    for (final group in groups) {
+      final cols = group.map((t) => t.headers.length).reduce((a, b) => a > b ? a : b);
       final rows = StringBuffer();
       final merges = <String>[];
       String band(int r, String text, int style) {
@@ -25157,49 +25191,64 @@ class DailyAttendanceReport {
 
       rows.write(band(1, title, 5));
       rows.write(band(2, period, 10));
-      rows.write(band(3, tb.title, 10));
-      final head = StringBuffer('<row r="5" ht="26" customHeight="1">');
-      for (var c = 0; c < cols; c++) {
-        head.write(sc(c, 5, tb.headers[c], 1));
-      }
-      head.write('</row>');
-      rows.write(head);
-      var r = 6;
-      for (final row in tb.rows) {
-        final line = StringBuffer('<row r="$r">');
-        for (var c = 0; c < row.length; c++) {
-          final v = row[c];
-          final n = tb.text.contains(c) ? null : int.tryParse(v);
-          if (n != null) {
-            line.write(nc(c, r, n, 2));
-          } else if (v == 'Absent') {
-            line.write(sc(c, r, v, 9));
-          } else if (v == 'Present') {
-            line.write(sc(c, r, v, 7));
-          } else {
-            line.write(sc(c, r, v, tb.left.contains(c) ? 3 : 2));
-          }
+      var r = 3;
+      var freezeRow = 5;
+      for (var gi = 0; gi < group.length; gi++) {
+        final tb = group[gi];
+        rows.write(band(r, tb.title, 10));
+        r++;
+        if (!singleSheet) r++; // keep the original layout (blank row 4)
+        final head = StringBuffer('<row r="$r" ht="26" customHeight="1">');
+        for (var c = 0; c < tb.headers.length; c++) {
+          head.write(sc(c, r, tb.headers[c], 1));
         }
-        line.write('</row>');
-        rows.write(line);
+        head.write('</row>');
+        rows.write(head);
+        if (gi == 0) freezeRow = r;
         r++;
-      }
-      r++;
-      for (final n in tb.notes) {
-        rows.write('<row r="$r">${sc(0, r, n, 6)}</row>');
+        for (final row in tb.rows) {
+          final line = StringBuffer('<row r="$r">');
+          for (var c = 0; c < row.length; c++) {
+            final v = row[c];
+            final n = tb.text.contains(c) ? null : int.tryParse(v);
+            if (n != null) {
+              line.write(nc(c, r, n, 2));
+            } else if (v == 'Absent') {
+              line.write(sc(c, r, v, 9));
+            } else if (v == 'Present') {
+              line.write(sc(c, r, v, 7));
+            } else {
+              line.write(sc(c, r, v, tb.left.contains(c) ? 3 : 2));
+            }
+          }
+          line.write('</row>');
+          rows.write(line);
+          r++;
+        }
         r++;
+        for (final n in tb.notes) {
+          rows.write('<row r="$r">${sc(0, r, n, 6)}</row>');
+          r++;
+        }
+        if (singleSheet) r++; // blank row before the next table
       }
       final colsXml = StringBuffer('<cols>');
       for (var c = 0; c < cols; c++) {
-        final w = (tb.weights[c] * 8).clamp(8, 44);
+        var wt = 1.0;
+        for (final t in group) {
+          if (c < t.weights.length && t.weights[c] > wt) wt = t.weights[c];
+        }
+        final w = (wt * 8).clamp(8, 44);
         colsXml.write(
             '<col min="${c + 1}" max="${c + 1}" width="$w" customWidth="1"/>');
       }
       colsXml.write('</cols>');
+      final pane = singleSheet
+          ? ''
+          : '<pane ySplit="$freezeRow" topLeftCell="A${freezeRow + 1}" activePane="bottomLeft" state="frozen"/>';
       sheets.add('$xmlHead<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
           '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>'
-          '<sheetViews><sheetView workbookViewId="0">'
-          '<pane ySplit="5" topLeftCell="A6" activePane="bottomLeft" state="frozen"/>'
+          '<sheetViews><sheetView workbookViewId="0">$pane'
           '</sheetView></sheetViews>'
           '<sheetFormatPr defaultRowHeight="16"/>'
           '$colsXml<sheetData>$rows</sheetData>'
@@ -25208,7 +25257,7 @@ class DailyAttendanceReport {
           '<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>'
           '<pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/>'
           '</worksheet>');
-      names.add(sheetName(tb.title));
+      names.add(singleSheet ? 'Daily attendance' : sheetName(group.first.title));
     }
 
     const rel =
@@ -25284,7 +25333,8 @@ class DailyAttendanceReport {
 
   // ---------------- Word ----------------
   static Uint8List docx(List<_DrTable> tables, String period,
-      {String title = 'DAILY ATTENDANCE REPORT'}) {
+      {String title = 'DAILY ATTENDANCE REPORT',
+        bool singleSheet = false}) {
     String x(String t) => ExamService._xml(_t(t));
     const ns =
         'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
@@ -25334,9 +25384,13 @@ class DailyAttendanceReport {
         for (final w in tb.weights) (pageW * w / total).floor()
       ];
       widths[1] += pageW - widths.fold<int>(0, (a, b) => a + b);
-      body.write(para(title,
-          sz: 30, sp: 30, pageBreak: ti > 0));
-      body.write(para(period, b: false, sz: 20, sp: 20));
+      if (!singleSheet || ti == 0) {
+        // single sheet: the heading appears once, at the very top
+        body.write(para(title, sz: 30, sp: 30));
+        body.write(para(period, b: false, sz: 20, sp: 20));
+      } else {
+        body.write(para('', b: false, sz: 20, sp: 120)); // gap between tables
+      }
       body.write(
           '<w:tbl><w:tblPr><w:tblW w:w="$pageW" w:type="dxa"/>$tblBorders'
               '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>'
@@ -25663,6 +25717,8 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
   Future<_DrAnalysis>? _anFuture;
   bool _rDetail = true; // the download also lists the students of each class
   String _rShift = ''; // '' = Shift A + Shift B
+  /// Download / print all classes on one continuous sheet (no page per class).
+  final ValueNotifier<bool> _rSingleSheet = ValueNotifier<bool>(false);
   String _rStatus = ''; // '' = all students, 'a' = absent, 'p' = never absent
   String _show = 'all'; // list filter: all | p (present) | a (absent)
 
@@ -26464,15 +26520,19 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
         alignment: Alignment.centerLeft,
         child: _ReportMenuButton(
           label: 'Download / print',
+          singleSheet: _rSingleSheet,
           fileName: () => _safeFile(
               'Daily-attendance-report-${DateFormat('yyyy-MM-dd').format(_rFrom)}'
                   '${_rFrom == _rTo ? '' : '-to-${DateFormat('yyyy-MM-dd').format(_rTo)}'}'),
           build: () async => DailyAttendanceReport.pdf(
-              await _reportTables(), _reportPeriod),
+              await _reportTables(), _reportPeriod,
+              singleSheet: _rSingleSheet.value),
           buildXlsx: () async => DailyAttendanceReport.xlsx(
-              await _reportTables(), _reportPeriod),
+              await _reportTables(), _reportPeriod,
+              singleSheet: _rSingleSheet.value),
           buildDocx: () async => DailyAttendanceReport.docx(
-              await _reportTables(), _reportPeriod),
+              await _reportTables(), _reportPeriod,
+              singleSheet: _rSingleSheet.value),
         ),
       ),
       const SizedBox(height: 12),
@@ -32049,9 +32109,14 @@ class _ReportMenuButton extends StatefulWidget {
   final bool iconOnly;
   final String label;
 
+  /// When given, the menu shows a "Single sheet" tick box. The report
+  /// builders read [singleSheet].value when the person taps.
+  final ValueNotifier<bool>? singleSheet;
+
   /// Shown to teachers too (the Academic page); other reports are admin only.
   final bool allowScoped;
   const _ReportMenuButton({
+    this.singleSheet,
     required this.build,
     this.buildXlsx,
     this.buildDocx,
@@ -32121,7 +32186,27 @@ class _ReportMenuButtonState extends State<_ReportMenuButton> {
             width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.5)),
       );
     }
-    final items = [
+    final single = widget.singleSheet;
+    final items = <PopupMenuEntry<String>>[
+      if (single != null) ...[
+        PopupMenuItem<String>(
+          padding: EdgeInsets.zero,
+          child: StatefulBuilder(
+            builder: (ctx, setM) => CheckboxListTile(
+              dense: true,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: single.value,
+              title: const Text('Single sheet (all classes together)'),
+              subtitle: const Text('No page break between classes'),
+              onChanged: (v) {
+                single.value = v ?? false;
+                setM(() {});
+              },
+            ),
+          ),
+        ),
+        const PopupMenuDivider(),
+      ],
       if (widget.buildXlsx != null)
         const PopupMenuItem(
             value: 'xlsx',
@@ -40019,27 +40104,468 @@ class AcademicScreen extends StatelessWidget {
   const AcademicScreen({super.key});
 
   @override
-  Widget build(BuildContext context) => DefaultTabController(
-    length: 2,
-    child: Scaffold(
-      appBar: AppBar(
-        title: const Text('Academic'),
-        bottom: const TabBar(tabs: [
-          Tab(icon: Icon(Icons.calendar_view_week), text: 'Scheme of work'),
-          Tab(icon: Icon(Icons.menu_book), text: 'Lesson plan'),
+  Widget build(BuildContext context) => StreamBuilder<UserProfile>(
+    stream: UserProfile.watchMine(),
+    builder: (context, snap) {
+      // the Performance tab is for administrators only
+      final admin = snap.data?.isAdmin == true;
+      return DefaultTabController(
+        key: ValueKey(admin),
+        length: admin ? 3 : 2,
+        child: Scaffold(
+          appBar: AppBar(
+            title: const Text('Academic'),
+            bottom: TabBar(tabs: [
+              const Tab(
+                  icon: Icon(Icons.calendar_view_week),
+                  text: 'Scheme of work'),
+              const Tab(icon: Icon(Icons.menu_book), text: 'Lesson plan'),
+              if (admin)
+                const Tab(icon: Icon(Icons.insights), text: 'Performance'),
+            ]),
+          ),
+          body: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: admin ? 1200 : 900),
+              child: TabBarView(children: [
+                const SchemeOfWorkGenerator(),
+                const LessonPlanGenerator(),
+                if (admin) const AcademicPerformanceTab(),
+              ]),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+// ---------------------------------------------------------------- Performance (admin only)
+
+/// Admin only: the PROGRESS of the schemes of work and the lesson plans of
+/// every subject in every form. For each saved scheme it shows how many weeks
+/// of the term have started, how many of those weeks have at least one
+/// saved lesson plan, the topic filled in and the last lesson plan date.
+/// Read only; the numbers come from schemesOfWork and lessonPlans.
+class AcademicPerformanceTab extends StatefulWidget {
+  const AcademicPerformanceTab({super.key});
+
+  @override
+  State<AcademicPerformanceTab> createState() => _AcademicPerformanceTabState();
+}
+
+/// The progress of one saved scheme of work.
+class _SowProgress {
+  final String teacher, form, subject, term, current, lastPlan;
+  final int total, elapsed, covered, filled, plans;
+  const _SowProgress({
+    required this.teacher,
+    required this.form,
+    required this.subject,
+    required this.term,
+    required this.current,
+    required this.lastPlan,
+    required this.total,
+    required this.elapsed,
+    required this.covered,
+    required this.filled,
+    required this.plans,
+  });
+
+  /// Share of the started weeks that have a lesson plan (null = not started).
+  double? get coverage => elapsed == 0 ? null : covered / elapsed;
+}
+
+class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
+    with AutomaticKeepAliveClientMixin {
+  String? _term; // null = the current term
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _schemes =
+  FirebaseFirestore.instance.collection('schemesOfWork').snapshots();
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _plans =
+  FirebaseFirestore.instance.collection('lessonPlans').snapshots();
+
+  @override
+  bool get wantKeepAlive => true;
+
+  Color _col(double? c) => c == null
+      ? Colors.blueGrey
+      : (c >= .8 ? kGreen : (c >= .5 ? kLate : kRed));
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+      children: [
+        const Text('Scheme of work and lesson plan progress',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        const Text(
+            'Administrators only. For every form and subject: how far the '
+                'scheme of work has gone this term and how many of those weeks '
+                'have a saved lesson plan.',
+            style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+        const SizedBox(height: 12),
+        StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: _schemes,
+          builder: (context, sSnap) =>
+              StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                stream: _plans,
+                builder: (context, pSnap) {
+                  final err = sSnap.error ?? pSnap.error;
+                  if (err != null) return Text('Could not load the progress: $err');
+                  if (!sSnap.hasData || !pSnap.hasData) {
+                    return const Padding(
+                      padding: EdgeInsets.all(32),
+                      child: Center(child: CircularProgressIndicator()),
+                    );
+                  }
+                  return _body(sSnap.data!, pSnap.data!);
+                },
+              ),
+        ),
+      ],
+    );
+  }
+
+  Widget _body(QuerySnapshot<Map<String, dynamic>> schemeSnap,
+      QuerySnapshot<Map<String, dynamic>> planSnap) {
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final plans = [for (final d in planSnap.docs) d.data()];
+    final all = <_SowProgress>[];
+    const options = ['Term 1', 'Term 2', 'Both terms'];
+
+    // the week a row belongs to: Term 1 / Term 2 (a scheme made for both terms
+    // keeps the term on every week)
+    String rowTerm(Map<String, dynamic> m, Map r) {
+      final t = '${r['term'] ?? m['term'] ?? ''}';
+      return t == 'Term 2' ? 'Term 2' : 'Term 1';
+    }
+
+    // the term that has today in one of its weeks (else both terms)
+    String? currentTerm;
+    for (final d in schemeSnap.docs) {
+      final m = d.data();
+      final rows = m['rows'];
+      if (rows is! List) continue;
+      for (final r in rows) {
+        if (r is Map &&
+            '${r['from']}'.compareTo(today) <= 0 &&
+            '${r['to']}'.compareTo(today) >= 0) {
+          currentTerm = rowTerm(m, r);
+        }
+      }
+    }
+    final term = _term ?? currentTerm ?? 'Both terms';
+
+    for (final d in schemeSnap.docs) {
+      final m = d.data();
+      final allRows = m['rows'];
+      if (allRows is! List || allRows.isEmpty) continue;
+      // only the weeks of the chosen term
+      final rows = [
+        for (final r in allRows)
+          if (r is Map && (term == 'Both terms' || rowTerm(m, r) == term)) r
+      ];
+      if (rows.isEmpty) continue;
+      final form = '${m['form'] ?? ''}';
+      final subject = '${m['subject'] ?? ''}';
+      final mine = [
+        for (final p in plans)
+          if ('${p['form']}' == form && '${p['subject']}' == subject) p
+      ];
+      var total = 0, elapsed = 0, covered = 0, filled = 0;
+      var current = '';
+      var first = '9999-99-99', last = '0000-00-00';
+      for (final r in rows) {
+        if (r is! Map) continue;
+        final from = '${r['from']}', to = '${r['to']}';
+        final topic = '${r['topic'] ?? ''}'.trim();
+        total++;
+        if (topic.isNotEmpty) filled++;
+        if (from.compareTo(first) < 0) first = from;
+        if (to.compareTo(last) > 0) last = to;
+        if (from.compareTo(today) <= 0) {
+          elapsed++;
+          final has = mine.any((p) {
+            final dt = '${p['date'] ?? ''}';
+            return dt.compareTo(from) >= 0 && dt.compareTo(to) <= 0;
+          });
+          if (has) covered++;
+          if (to.compareTo(today) >= 0) current = topic;
+        }
+      }
+      var n = 0;
+      var lastPlan = '';
+      for (final p in mine) {
+        final dt = '${p['date'] ?? ''}';
+        if (dt.compareTo(first) >= 0 && dt.compareTo(last) <= 0) {
+          n++;
+          if (dt.compareTo(lastPlan) > 0) lastPlan = dt;
+        }
+      }
+      all.add(_SowProgress(
+        teacher: '${m['teacherName'] ?? ''}'.trim().isEmpty
+            ? '-'
+            : '${m['teacherName']}',
+        form: form,
+        subject: subject,
+        term: '${m['term'] ?? ''}',
+        current: current,
+        lastPlan: lastPlan,
+        total: total,
+        elapsed: elapsed,
+        covered: covered,
+        filled: filled,
+        plans: n,
+      ));
+    }
+
+    final list = all;
+
+    final forms = <String>[
+      ...ExamService.forms,
+      for (final x in list)
+        if (!ExamService.forms.contains(x.form)) x.form,
+    ].toSet().toList();
+    final subjects = <String>[
+      ...ExamService.subjects,
+      for (final x in list)
+        if (!ExamService.subjects.contains(x.subject)) x.subject,
+    ].toSet().toList();
+
+    List<_SowProgress> at(String f, String sub) => [
+      for (final x in list)
+        if (x.form == f && x.subject == sub) x
+    ];
+
+    final missing = [
+      for (final f in forms)
+        for (final sub in subjects)
+          if (at(f, sub).isEmpty) '$f $sub'
+    ];
+    final behind = list.where((x) => (x.coverage ?? 1) < .5).length;
+    final planCount = list.fold<int>(0, (a, x) => a + x.plans);
+
+    Widget summary(String title, String value, IconData icon, Color c) => Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, color: c, size: 28),
+          const SizedBox(width: 10),
+          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title,
+                style:
+                const TextStyle(fontSize: 12, color: Colors.black54)),
+            Text(value,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w700)),
+          ]),
         ]),
       ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 900),
-          child: TabBarView(children: const [
-            SchemeOfWorkGenerator(),
-            LessonPlanGenerator(),
-          ]),
+    );
+
+    Widget cell(Widget child, {Color? bg, double w = 128}) => Container(
+      width: w,
+      height: 66,
+      alignment: Alignment.center,
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: child,
+    );
+
+    Widget head(String t, {double w = 128}) => Container(
+      width: w,
+      height: 40,
+      alignment: Alignment.center,
+      color: Theme.of(context).colorScheme.primaryContainer,
+      child: Text(t,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+          textAlign: TextAlign.center),
+    );
+
+    Widget bar(double? v, Color c) => ClipRRect(
+      borderRadius: BorderRadius.circular(4),
+      child: LinearProgressIndicator(
+          value: v ?? 0,
+          minHeight: 6,
+          color: c,
+          backgroundColor: c.withOpacity(.15)),
+    );
+
+    Widget matrixCell(String f, String sub) {
+      final l = at(f, sub);
+      if (l.isEmpty) {
+        return cell(
+            const Text('No scheme',
+                style: TextStyle(fontSize: 12, color: Colors.black38)),
+            bg: Colors.black.withOpacity(.03));
+      }
+      final elapsed = l.fold<int>(0, (a, x) => a + x.elapsed);
+      final covered = l.fold<int>(0, (a, x) => a + x.covered);
+      final total = l.map((x) => x.total).reduce((a, b) => a > b ? a : b);
+      final wk = l.map((x) => x.elapsed).reduce((a, b) => a > b ? a : b);
+      final cov = elapsed == 0 ? null : covered / elapsed;
+      final c = _col(cov);
+      return cell(
+        Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(cov == null ? 'Not started' : '${(cov * 100).round()}% planned',
+              style: TextStyle(
+                  fontSize: 14, fontWeight: FontWeight.w800, color: c)),
+          const SizedBox(height: 4),
+          bar(cov ?? 0, c),
+          const SizedBox(height: 4),
+          Text('Week $wk/$total · LP $covered/$elapsed',
+              style: const TextStyle(fontSize: 11, color: Colors.black54)),
+        ]),
+        bg: c.withOpacity(.07),
+      );
+    }
+
+    final byTeacher = [...list]..sort((a, b) =>
+        (a.coverage ?? 2).compareTo(b.coverage ?? 2)); // behind first
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      _acDrop('Term', term, options, (v) => setState(() => _term = v),
+          width: 220),
+      const SizedBox(height: 14),
+      if (all.isEmpty)
+        const Padding(
+          padding: EdgeInsets.all(32),
+          child: Center(
+              child: Text(
+                  'No scheme of work has been saved yet.\n'
+                      'Teachers save them in the Scheme of work tab.',
+                  textAlign: TextAlign.center)),
+        )
+      else ...[
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          summary('Schemes of work', '${list.length}', Icons.calendar_view_week,
+              const Color(0xFF6A1B9A)),
+          summary('Lesson plans saved', '$planCount', Icons.menu_book,
+              const Color(0xFF1565C0)),
+          summary('Behind (under 50%)', '$behind', Icons.warning_amber,
+              behind == 0 ? kGreen : kRed),
+          summary('Form / subject without a scheme', '${missing.length}',
+              Icons.report_gmailerrorred,
+              missing.isEmpty ? kGreen : kLate),
+        ]),
+        const SizedBox(height: 16),
+        Text('$term: lesson plan coverage of the weeks started',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Column(children: [
+              Row(children: [
+                head('Subject', w: 120),
+                for (final f in forms) head(f),
+              ]),
+              for (final sub in subjects) ...[
+                const Divider(height: 1),
+                Row(children: [
+                  Container(
+                    width: 120,
+                    height: 66,
+                    alignment: Alignment.centerLeft,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Text(sub,
+                        style: const TextStyle(fontWeight: FontWeight.w600)),
+                  ),
+                  for (final f in forms) matrixCell(f, sub),
+                ]),
+              ],
+            ]),
+          ),
         ),
-      ),
-    ),
-  );
+        const SizedBox(height: 6),
+        const Text(
+            'Week a/b = weeks of the scheme that have started / all weeks. '
+                'LP x/y = started weeks that have at least one saved lesson plan '
+                'for that form and subject. Green 80%+, orange 50%+, red below.',
+            style: TextStyle(fontSize: 12, color: Colors.black54)),
+        const SizedBox(height: 18),
+        const Text('By teacher (furthest behind first)',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        for (final x in byTeacher)
+          Card(
+            margin: const EdgeInsets.only(bottom: 8),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Expanded(
+                        child: Text('${x.teacher}  ·  ${x.form} ${x.subject}',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w700, fontSize: 14.5)),
+                      ),
+                      Text(x.term,
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.black54)),
+                    ]),
+                    const SizedBox(height: 8),
+                    Row(children: [
+                      const SizedBox(
+                          width: 112,
+                          child: Text('Scheme of work',
+                              style: TextStyle(fontSize: 12))),
+                      Expanded(
+                          child: bar(
+                              x.total == 0 ? 0 : x.elapsed / x.total,
+                              const Color(0xFF6A1B9A))),
+                      SizedBox(
+                          width: 92,
+                          child: Text('  week ${x.elapsed}/${x.total}',
+                              style: const TextStyle(fontSize: 12))),
+                    ]),
+                    const SizedBox(height: 6),
+                    Row(children: [
+                      const SizedBox(
+                          width: 112,
+                          child: Text('Lesson plans',
+                              style: TextStyle(fontSize: 12))),
+                      Expanded(child: bar(x.coverage ?? 0, _col(x.coverage))),
+                      SizedBox(
+                          width: 92,
+                          child: Text('  ${x.covered}/${x.elapsed} weeks',
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: _col(x.coverage)))),
+                    ]),
+                    const SizedBox(height: 6),
+                    Text(
+                        'Topics filled: ${x.filled}/${x.total}  ·  '
+                            'Lesson plans saved: ${x.plans}  ·  '
+                            'Last lesson plan: ${x.lastPlan.isEmpty ? 'none' : x.lastPlan}'
+                            '${x.current.isEmpty ? '' : '\nThis week: ${x.current}'}',
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.black54)),
+                  ]),
+            ),
+          ),
+        if (missing.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          const Text('Without a scheme of work in this term',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          Wrap(spacing: 6, runSpacing: 6, children: [
+            for (final x in missing)
+              Chip(
+                  label: Text(x, style: const TextStyle(fontSize: 12)),
+                  visualDensity: VisualDensity.compact),
+          ]),
+        ],
+      ],
+    ]);
+  }
 }
 
 /// Shared small helpers of the two generators.
@@ -40323,6 +40849,14 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   DateTime _start1 = _acDay(DateTime.now()); // first day of week 1
   DateTime? _start2; // Term 2 start (null = 4 weeks after Term 1 ends)
   String? _genForm, _genSubject; // what the shown rows were made for
+  int _genWeeks = 0; // the weeks, the revision switch and the topics the
+  bool _genRevision = true; // shown rows were made from (saved with them,
+  String _genTopics = ''; // so a reopened scheme can be made again)
+
+  /// Whose scheme this is (a saved scheme opened by an administrator keeps
+  /// its teacher) and the form|subject|term it was opened for.
+  String _ownerId = FirebaseAuth.instance.currentUser?.uid ?? '';
+  String _loadedKey = '';
 
   /// The days this teacher teaches (1 = Monday ... 7 = Sunday).
   Set<int> _days = {};
@@ -40404,6 +40938,10 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       return;
     }
     _syncStarts(_term); // the dates may have been changed in Settings
+    final me = FirebaseAuth.instance.currentUser?.uid ?? '';
+    if (_ownerId != me && '$_form|$_subject|$_term' != _loadedKey) {
+      _ownerId = me; // a different scheme: it is this person's own
+    }
     // the weeks of the chosen term(s); the last week of each term can be
     // a revision and test week
     final segs = _both
@@ -40479,6 +41017,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       _genTerm = _term;
       _genForm = _form;
       _genSubject = _subject;
+      _genWeeks = _weeks;
+      _genRevision = _revision;
+      _genTopics = _topics.text;
       _error = null;
     });
     _save(quiet: true); // so the Lesson plan can find it by date
@@ -40487,7 +41028,8 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   /// Saves the scheme (Firestore: schemesOfWork) for the Lesson plan.
   Future<void> _save({bool quiet = false}) async {
     if (_rows.isEmpty || _genForm == null || _genSubject == null) return;
-    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final me = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final uid = _ownerId.isEmpty ? me : _ownerId;
     final id = _safeFile('${_genForm}_${_genSubject}_${_genTerm}_$uid');
     final day = DateFormat('yyyy-MM-dd');
     final data = <String, dynamic>{
@@ -40497,6 +41039,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       'term': _genTerm,
       'teacherId': uid,
       'teacherName': _teacher.text.trim(),
+      'weeks': _genWeeks,
+      'revision': _genRevision,
+      'topics': _genTopics,
       'days': ([..._effDays]..sort()),
       'rows': [
         for (final r in _rows)
@@ -40529,6 +41074,288 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
           content: Text('Could not save online: $e\n'
               'It stays on this device until the app is closed.')));
     }
+  }
+
+  /// Generate; asks first when it would replace the weeks shown or a scheme
+  /// that is already saved for this form, subject and term.
+  Future<void> _generateAsk() async {
+    if (_form == null || _subject == null) {
+      _generate(); // shows what is missing
+      return;
+    }
+    if (_rows.isNotEmpty) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Generate again?'),
+          content: const Text(
+              'The weeks below are made again from the topics. Your changes '
+                  'to them will be replaced.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: const Text('Generate again')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    } else {
+      final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+      final id = _safeFile('${_form}_${_subject}_${_term}_$uid');
+      Map<String, dynamic>? saved;
+      try {
+        final d = await FirebaseFirestore.instance
+            .collection('schemesOfWork')
+            .doc(id)
+            .get();
+        if (d.exists) saved = {...?d.data(), 'id': d.id};
+      } catch (_) {}
+      saved ??= _AcademicStore.cache[id];
+      if (saved != null) {
+        if (!mounted) return;
+        final c = await showDialog<String>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('Already saved'),
+            content: Text('A scheme of work for $_form $_subject $_term is '
+                'already saved. Open it to continue, or make a new one that '
+                'replaces it.'),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(c, 'cancel'),
+                  child: const Text('Cancel')),
+              OutlinedButton(
+                  onPressed: () => Navigator.pop(c, 'open'),
+                  child: const Text('Open saved')),
+              FilledButton(
+                  onPressed: () => Navigator.pop(c, 'new'),
+                  child: const Text('Replace it')),
+            ],
+          ),
+        );
+        if (!mounted || c == null || c == 'cancel') return;
+        if (c == 'open') {
+          _loadScheme(saved);
+          return;
+        }
+      }
+    }
+    _generate();
+  }
+
+  /// Moves the content of a week up or down (the week numbers and dates
+  /// stay where they are).
+  void _swap(int i, int j) {
+    final a = _rows[i], b = _rows[j];
+    void sw(TextEditingController x, TextEditingController y) {
+      final t = x.text;
+      x.text = y.text;
+      y.text = t;
+    }
+
+    sw(a.topic, b.topic);
+    sw(a.objectives, b.objectives);
+    sw(a.activities, b.activities);
+    sw(a.resources, b.resources);
+    sw(a.assessment, b.assessment);
+    setState(() {});
+  }
+
+  Widget _moveButtons(_SowRow r) {
+    final i = _rows.indexOf(r);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      IconButton(
+        tooltip: 'Move this content to the week above',
+        visualDensity: VisualDensity.compact,
+        icon: const Icon(Icons.arrow_upward, size: 18),
+        onPressed: i > 0 ? () => _swap(i, i - 1) : null,
+      ),
+      IconButton(
+        tooltip: 'Move this content to the week below',
+        visualDensity: VisualDensity.compact,
+        icon: const Icon(Icons.arrow_downward, size: 18),
+        onPressed: i >= 0 && i < _rows.length - 1 ? () => _swap(i, i + 1) : null,
+      ),
+    ]);
+  }
+
+  /// Lists the saved schemes of work and opens the chosen one.
+  Future<void> _openSaved() async {
+    final me = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final scoped = teacherScope.value.scoped;
+    final items = <Map<String, dynamic>>[];
+    try {
+      Query<Map<String, dynamic>> q =
+      FirebaseFirestore.instance.collection('schemesOfWork');
+      if (scoped) q = q.where('teacherId', isEqualTo: me);
+      final snap = await q.get();
+      for (final d in snap.docs) {
+        items.add({...d.data(), 'id': d.id});
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Could not load: $e')));
+      }
+    }
+    for (final m in _AcademicStore.cache.values) {
+      if (!items.any((x) => x['id'] == m['id']) &&
+          (!scoped || m['teacherId'] == me)) {
+        items.add(m);
+      }
+    }
+    int stamp(Map<String, dynamic> m) =>
+        m['updatedAt'] is Timestamp
+            ? (m['updatedAt'] as Timestamp).millisecondsSinceEpoch
+            : 0;
+    items.sort((a, b) => stamp(b).compareTo(stamp(a)));
+    if (!mounted) return;
+    final pick = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          title: const Text('Saved schemes of work'),
+          content: SizedBox(
+            width: 440,
+            child: items.isEmpty
+                ? const Text('Nothing saved yet. Generate a scheme and press Save.')
+                : ListView(shrinkWrap: true, children: [
+              for (final m in items)
+                ListTile(
+                  dense: true,
+                  title: Text('${m['form']}  |  ${m['subject']}  |  ${m['term']}'),
+                  subtitle: Text([
+                    if ('${m['teacherName'] ?? ''}'.isNotEmpty)
+                      '${m['teacherName']}',
+                    '${(m['rows'] is List) ? (m['rows'] as List).length : 0} weeks',
+                    if (stamp(m) > 0)
+                      DateFormat('d MMM yyyy').format(
+                          (m['updatedAt'] as Timestamp).toDate()),
+                  ].join('  |  ')),
+                  onTap: () => Navigator.pop(c, m),
+                  trailing: IconButton(
+                    tooltip: 'Delete',
+                    icon: const Icon(Icons.delete_outline, size: 20),
+                    onPressed: () async {
+                      final yes = await showDialog<bool>(
+                        context: c,
+                        builder: (c2) => AlertDialog(
+                          title: const Text('Delete this scheme?'),
+                          content: Text(
+                              '${m['form']} ${m['subject']} ${m['term']} will be removed.'),
+                          actions: [
+                            TextButton(
+                                onPressed: () => Navigator.pop(c2, false),
+                                child: const Text('Cancel')),
+                            FilledButton(
+                                onPressed: () => Navigator.pop(c2, true),
+                                child: const Text('Delete')),
+                          ],
+                        ),
+                      );
+                      if (yes != true) return;
+                      try {
+                        await FirebaseFirestore.instance
+                            .collection('schemesOfWork')
+                            .doc('${m['id']}')
+                            .delete();
+                      } catch (_) {}
+                      _AcademicStore.cache.remove('${m['id']}');
+                      setD(() => items.remove(m));
+                    },
+                  ),
+                ),
+            ]),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: const Text('Close')),
+          ],
+        ),
+      ),
+    );
+    if (pick != null && mounted) _loadScheme(pick);
+  }
+
+  /// Shows a saved scheme: the form, subject, term, topics and every week.
+  void _loadScheme(Map<String, dynamic> m) {
+    final raw = m['rows'];
+    final fresh = <_SowRow>[];
+    if (raw is List) {
+      for (final r in raw) {
+        if (r is! Map) continue;
+        final from = DateTime.tryParse('${r['from']}') ?? DateTime.now();
+        fresh.add(_SowRow(
+          '${r['term'] ?? ''}',
+          _acDay(from),
+          '${r['week'] ?? ''}',
+          '${r['topic'] ?? ''}',
+          '${r['objectives'] ?? ''}',
+          '${r['activities'] ?? ''}',
+          '${r['resources'] ?? ''}',
+          '${r['assessment'] ?? ''}',
+        ));
+      }
+    }
+    if (fresh.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('This saved scheme has no weeks.')));
+      return;
+    }
+    // older saves have no topics list: take it from the weeks
+    var topics = '${m['topics'] ?? ''}';
+    if (topics.trim().isEmpty) {
+      final seen = <String>[];
+      for (final r in fresh) {
+        if (r.topic.text.startsWith('Revision and end of')) continue;
+        for (final t in r.topic.text
+            .replaceAll(' (continued)', '')
+            .split(RegExp(r';\s*'))) {
+          if (t.trim().isNotEmpty && !seen.contains(t.trim())) seen.add(t.trim());
+        }
+      }
+      topics = seen.join('\n');
+    }
+    final term = '${m['term'] ?? 'Term 1'}';
+    final dl = m['days'];
+    setState(() {
+      for (final r in _rows) {
+        r.dispose();
+      }
+      _rows
+        ..clear()
+        ..addAll(fresh);
+      _term = _terms.contains(term) ? term : 'Term 1';
+      _form = '${m['form']}';
+      _subject = '${m['subject']}';
+      final w = m['weeks'];
+      _weeks = (w is num ? w.toInt() : fresh.length).clamp(4, 45);
+      _revision = m['revision'] is bool ? m['revision'] as bool : _revision;
+      if (dl is List) {
+        final d = {
+          for (final e in dl)
+            if (e is num) e.toInt()
+        };
+        if (d.isNotEmpty) _days = d;
+      }
+      _topics.text = topics;
+      if ('${m['teacherName'] ?? ''}'.isNotEmpty) {
+        _teacher.text = '${m['teacherName']}';
+      }
+      _genTerm = _term;
+      _genForm = _form;
+      _genSubject = _subject;
+      _genWeeks = _weeks;
+      _genRevision = _revision;
+      _genTopics = topics;
+      _ownerId = '${m['teacherId'] ?? ''}';
+      _loadedKey = '$_form|$_subject|$_term';
+      _error = null;
+    });
   }
 
   String get _period =>
@@ -40589,7 +41416,9 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
         const Text(
             'Choose the form, subject and term, type the topics (one per '
                 'line), then generate. The weeks and their dates come from '
-                'Settings > Academic. '
+                'Settings > Academic. Use Open saved to continue a saved '
+                'scheme: change the topics and press Generate again, or move '
+                'a week\'s content up or down with the arrows. '
                 'Edit any cell and press Save: the Lesson plan then fills '
                 'the topic from this scheme by date.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
@@ -40680,9 +41509,14 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
           ),
         Wrap(spacing: 10, runSpacing: 10, children: [
           FilledButton.icon(
-            onPressed: _generate,
+            onPressed: _generateAsk,
             icon: const Icon(Icons.auto_fix_high),
             label: Text(_rows.isEmpty ? 'Generate' : 'Generate again'),
+          ),
+          OutlinedButton.icon(
+            onPressed: _openSaved,
+            icon: const Icon(Icons.folder_open),
+            label: const Text('Open saved'),
           ),
           OutlinedButton.icon(
             onPressed: _rows.isEmpty ? null : () => _save(),
@@ -40712,26 +41546,28 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             child: Padding(
               padding: const EdgeInsets.all(12),
               child: Column(children: [
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Wrap(spacing: 6, children: [
-                      if (_genBoth)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(children: [
+                    Expanded(
+                      child: Wrap(spacing: 6, runSpacing: 4, children: [
+                        if (_genBoth)
+                          Chip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(r.term,
+                                style: const TextStyle(
+                                    fontSize: 12, fontWeight: FontWeight.w700)),
+                          ),
                         Chip(
                           visualDensity: VisualDensity.compact,
-                          label: Text(r.term,
-                              style: const TextStyle(
-                                  fontSize: 12, fontWeight: FontWeight.w700)),
+                          avatar: const Icon(Icons.event, size: 14),
+                          label: Text(_range(r),
+                              style: const TextStyle(fontSize: 12)),
                         ),
-                      Chip(
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.event, size: 14),
-                        label: Text(_range(r),
-                            style: const TextStyle(fontSize: 12)),
-                      ),
-                    ]),
-                  ),
+                      ]),
+                    ),
+                    _moveButtons(r),
+                  ]),
                 ),
                 Row(children: [
                   SizedBox(width: 90, child: _acField(r.week, 'Week')),
