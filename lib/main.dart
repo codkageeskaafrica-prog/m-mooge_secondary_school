@@ -12057,6 +12057,17 @@ class AppSettings {
   /// Finance: the ways a payment can be received.
   final List<String> paymentMethods;
 
+  /// Academic: the weekend days (DateTime.monday ... sunday); no lessons then.
+  final List<int> weekendDays;
+
+  /// Academic: the first day (yyyy-MM-dd, or '') and the number of weeks of
+  /// each term. The Scheme of work starts from these.
+  final String term1Start, term2Start;
+  final int term1Weeks, term2Weeks;
+
+  /// Academic: the usual length of a lesson in minutes (Lesson plan).
+  final int lessonMinutes;
+
   const AppSettings({
     this.weekStart = DateTime.monday,
     this.maxMark = 100.0,
@@ -12098,6 +12109,12 @@ class AppSettings {
     this.currency = 'USD',
     this.monthlyFees = const {},
     this.paymentMethods = const ['Cash', 'Mobile money', 'Bank'],
+    this.weekendDays = const [DateTime.friday],
+    this.term1Start = '',
+    this.term2Start = '',
+    this.term1Weeks = 21,
+    this.term2Weeks = 22,
+    this.lessonMinutes = 40,
   });
 
   /// Used until the first exam is added in Settings.
@@ -12381,6 +12398,26 @@ class AppSettings {
           if (e is String && e.trim().isNotEmpty) e.trim(),
       ]
           : d.paymentMethods,
+      weekendDays: m['weekendDays'] is List
+          ? ({
+        for (final e in (m['weekendDays'] as List))
+          if (e is num && e >= 1 && e <= 7) e.toInt(),
+      }.toList()
+        ..sort())
+          : d.weekendDays,
+      term1Start:
+      m['term1Start'] is String ? m['term1Start'] as String : d.term1Start,
+      term2Start:
+      m['term2Start'] is String ? m['term2Start'] as String : d.term2Start,
+      term1Weeks: m['term1Weeks'] is num
+          ? (m['term1Weeks'] as num).toInt().clamp(1, 45)
+          : d.term1Weeks,
+      term2Weeks: m['term2Weeks'] is num
+          ? (m['term2Weeks'] as num).toInt().clamp(1, 45)
+          : d.term2Weeks,
+      lessonMinutes: m['lessonMinutes'] is num
+          ? (m['lessonMinutes'] as num).toInt().clamp(10, 180)
+          : d.lessonMinutes,
     );
   }
 }
@@ -12455,6 +12492,8 @@ const _kSetCats = <_SetCat>[
       Icons.emoji_events),
   _SetCat(2, 'Attendance', 'Week start and attendance colours',
       Icons.fact_check),
+  _SetCat(8, 'Academic', 'Weekend days, term dates and lesson length',
+      Icons.auto_stories),
   _SetCat(5, 'Finance', 'Currency, monthly fees and payment methods',
       Icons.account_balance_wallet),
   _SetCat(3, 'Users', 'Accounts, approval and page access',
@@ -13257,6 +13296,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       TextEditingController(text: _fmtMark(g)),
   ];
   final _newExam = TextEditingController();
+  late final _t1Weeks =
+  TextEditingController(text: '${appSettings.value.term1Weeks}');
+  late final _t2Weeks =
+  TextEditingController(text: '${appSettings.value.term2Weeks}');
+  late final _lessonMin =
+  TextEditingController(text: '${appSettings.value.lessonMinutes}');
   late final _appName = TextEditingController(text: appSettings.value.appName);
   late final _sig = [
     for (var i = 0; i < 3; i++)
@@ -13298,7 +13343,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     for (final c in [
-      _good, _warn, _newExam, _appName, ..._grade, _cur, _methods, ..._fee.values
+      _good, _warn, _newExam, _appName, ..._grade, _cur, _methods, ..._fee.values,
+      _t1Weeks, _t2Weeks, _lessonMin,
     ]) {
       c.dispose();
     }
@@ -13333,6 +13379,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _saveAcademic() async {
+    final a = int.tryParse(_t1Weeks.text.trim());
+    final b = int.tryParse(_t2Weeks.text.trim());
+    final m = int.tryParse(_lessonMin.text.trim());
+    if (a == null || b == null || a < 1 || a > 45 || b < 1 || b > 45) {
+      _toast('Enter the number of weeks of each term (1 to 45).');
+      return;
+    }
+    if (m == null || m < 10 || m > 180) {
+      _toast('Enter the length of a lesson in minutes (10 to 180).');
+      return;
+    }
+    await _save({'term1Weeks': a, 'term2Weeks': b, 'lessonMinutes': m},
+        'Academic settings saved');
+  }
+
+  Future<void> _pickTermStart(String key, DateTime? current) async {
+    final p = await showDatePicker(
+      context: context,
+      initialDate: current ?? DateTime.now(),
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 800)),
+    );
+    if (p == null || !mounted) return;
+    await _save({key: DateFormat('yyyy-MM-dd').format(p)});
   }
 
   Future<void> _saveRates() async {
@@ -14336,6 +14409,102 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _saveButton('Save colours', _saveRates),
       ]);
 
+  Widget _intField(TextEditingController c, String label) => TextField(
+    controller: c,
+    keyboardType: TextInputType.number,
+    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+    decoration: InputDecoration(
+      labelText: label,
+      border: const OutlineInputBorder(),
+      isDense: true,
+    ),
+  );
+
+  Widget _termRow(String label, String key, String start,
+      TextEditingController weeks) {
+    final d = DateTime.tryParse(start);
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+                width: 70,
+                child: Text(label,
+                    style: const TextStyle(fontWeight: FontWeight.w600))),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : () => _pickTermStart(key, d),
+              icon: const Icon(Icons.calendar_today, size: 18),
+              label: Text(d == null
+                  ? 'Set start date'
+                  : DateFormat('EEE d MMM yyyy').format(d)),
+            ),
+            if (d != null)
+              IconButton(
+                tooltip: 'Clear the date',
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: _busy ? null : () => _save({key: ''}),
+              ),
+            SizedBox(width: 120, child: _intField(weeks, 'Weeks')),
+          ]),
+    );
+  }
+
+  Widget _academicCard(AppSettings s) =>
+      _card('Academic', Icons.auto_stories, [
+        const Text('Weekend days',
+            style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 2),
+        const Text(
+            'No lessons on these days. The Scheme of work and the Lesson plan '
+                'leave them out.',
+            style: _hint),
+        const SizedBox(height: 10),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (var i = 0; i < 7; i++)
+            FilterChip(
+              label: Text(AppSettings.weekDays[i]),
+              selected: s.weekendDays.contains(i + 1),
+              onSelected: _busy
+                  ? null
+                  : (on) {
+                final set = {...s.weekendDays};
+                if (on) {
+                  set.add(i + 1);
+                } else {
+                  set.remove(i + 1);
+                }
+                if (set.length >= 7) {
+                  _toast('At least one day of the week must be a school day.');
+                  return;
+                }
+                _save({'weekendDays': (set.toList()..sort())});
+              },
+            ),
+        ]),
+        const Divider(height: 28),
+        const Text('Terms', style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 2),
+        const Text(
+            'The Scheme of work starts from these dates and uses these '
+                'numbers of weeks.',
+            style: _hint),
+        _termRow('Term 1', 'term1Start', s.term1Start, _t1Weeks),
+        _termRow('Term 2', 'term2Start', s.term2Start, _t2Weeks),
+        const Divider(height: 28),
+        const Text('Lesson',
+            style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 2),
+        const Text('The usual length of a lesson, used by the Lesson plan.',
+            style: _hint),
+        const SizedBox(height: 10),
+        SizedBox(width: 200, child: _intField(_lessonMin, 'Lesson length (min)')),
+        const SizedBox(height: 8),
+        _saveButton('Save academic settings', _saveAcademic),
+      ]);
+
   Widget _resultsCard() => _card('Results', Icons.emoji_events, [
     const Text('Grades', style: TextStyle(fontWeight: FontWeight.w600)),
     const SizedBox(height: 2),
@@ -14692,6 +14861,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ('Attendance', <Widget>[_attendanceCard(s)]),
       ];
     }
+    if (id == 8) {
+      return <(String, List<Widget>)>[
+        ('Academic', <Widget>[_academicCard(s)]),
+      ];
+    }
     if (id == 5) {
       return <(String, List<Widget>)>[
         ('Finance', <Widget>[_financeCard(s)]),
@@ -14859,7 +15033,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final admin = me.hasError || me.data?.fullAccess == true;
         final cats = [
           for (final c in _kSetCats)
-            if (((c.id != 3 && c.id != 7) || admin) &&
+            if (((c.id != 3 && c.id != 7 && c.id != 8) || admin) &&
                 (c.id != 6 || me.data?.isAdmin == true))
               c
         ];
@@ -39922,6 +40096,21 @@ String _acOneLine(String s) =>
 /// A date without the time of day.
 DateTime _acDay(DateTime d) => DateTime(d.year, d.month, d.day);
 
+/// The first day from [d] that is not a weekend day (Settings > Academic).
+DateTime _acNextWorking(DateTime d) {
+  final weekend = appSettings.value.weekendDays;
+  var x = d;
+  for (var i = 0; i < 7 && weekend.contains(x.weekday); i++) {
+    x = x.add(const Duration(days: 1));
+  }
+  return x;
+}
+
+/// "Mon, Tue, Thu" for a set of weekdays (1 = Monday ... 7 = Sunday).
+String _acDaysText(Iterable<int> days) => ([...days]..sort())
+    .map((d) => AppSettings.weekDays[d - 1].substring(0, 3))
+    .join(', ');
+
 /// A leading "- ", "* " or "1. " of a typed topic line.
 final RegExp _acBullet = RegExp(r'^(?:[-•*]+|\d+[.)])\s+');
 
@@ -39930,15 +40119,31 @@ final RegExp _acBullet = RegExp(r'^(?:[-•*]+|\d+[.)])\s+');
 ///  - a week with several topics ("A; B; C") gives one of them, by the day
 ///    of the week the lesson is on.
 ({String topic, String sub}) _acSplitTopic(
-    String raw, DateTime day, DateTime weekFrom) {
+    String raw, DateTime day, DateTime weekFrom,
+    {List<int>? days}) {
   var t = raw.replaceAll(' (continued)', '').trim();
   final parts = [
     for (final x in t.split(RegExp(r';\s*')))
       if (x.trim().isNotEmpty) x.trim()
   ];
   if (parts.length > 1) {
-    final off = day.difference(weekFrom).inDays.clamp(0, 6);
-    t = parts[(off * parts.length ~/ 7).clamp(0, parts.length - 1)];
+    var idx = day.difference(weekFrom).inDays.clamp(0, 6);
+    var total = 7;
+    if (days != null && days.isNotEmpty) {
+      // the lesson's place among the teaching days of that week
+      final teach = [
+        for (var i = 0; i < 7; i++)
+          if (days.contains(weekFrom.add(Duration(days: i)).weekday))
+            weekFrom.add(Duration(days: i))
+      ];
+      final pos = teach.indexWhere((x) =>
+      x.year == day.year && x.month == day.month && x.day == day.day);
+      if (pos >= 0 && teach.isNotEmpty) {
+        idx = pos;
+        total = teach.length;
+      }
+    }
+    t = parts[(idx * parts.length ~/ total).clamp(0, parts.length - 1)];
   }
   final i = t.indexOf(':');
   if (i > 0 && i < t.length - 1) {
@@ -39985,7 +40190,11 @@ class _AcademicStore {
         if (r is Map &&
             '${r['from']}'.compareTo(day) <= 0 &&
             '${r['to']}'.compareTo(day) >= 0) {
-          return {...Map<String, dynamic>.from(r), 'teacher': m['teacherName']};
+          return {
+            ...Map<String, dynamic>.from(r),
+            'teacher': m['teacherName'],
+            'days': m['days'],
+          };
         }
       }
     }
@@ -40032,8 +40241,39 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   // The school year has two terms (about 43 weeks in all).
   static const _terms = ['Term 1', 'Term 2', 'Both terms'];
-  static int _defaultWeeks(String t) =>
-      t == 'Term 1' ? 21 : (t == 'Term 2' ? 22 : 43);
+  // The weeks of each term come from Settings > Academic.
+  static int _defaultWeeks(String t) {
+    final s = appSettings.value;
+    return t == 'Term 1'
+        ? s.term1Weeks
+        : (t == 'Term 2' ? s.term2Weeks : s.term1Weeks + s.term2Weeks);
+  }
+
+  /// Weeks of Term 1 when both terms are made in one scheme.
+  int get _t1Weeks {
+    final s = appSettings.value;
+    return _weeks == s.term1Weeks + s.term2Weeks
+        ? s.term1Weeks
+        : (_weeks + 1) ~/ 2;
+  }
+
+  /// The start dates and the weeks of the term(s) from Settings > Academic.
+  void _applyTermDefaults(String t) {
+    final s = appSettings.value;
+    DateTime? day(String v) {
+      final d = DateTime.tryParse(v);
+      return d == null ? null : _acDay(d);
+    }
+
+    final a = day(s.term1Start), b = day(s.term2Start);
+    if (t == 'Term 2') {
+      if (b != null) _start1 = b;
+    } else if (a != null) {
+      _start1 = a;
+    }
+    _start2 = t == 'Both terms' ? b : null;
+    _weeks = _defaultWeeks(t);
+  }
   bool get _both => _term == 'Both terms';
   // the term setting the shown rows were generated with
   String _genTerm = 'Term 1';
@@ -40065,7 +40305,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   String? _form, _subject;
   String _term = 'Term 1';
-  int _weeks = 21;
+  int _weeks = appSettings.value.term1Weeks;
   bool _revision = true;
   String? _error;
   final _teacher = TextEditingController();
@@ -40075,8 +40315,20 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   DateTime? _start2; // Term 2 start (null = 4 weeks after Term 1 ends)
   String? _genForm, _genSubject; // what the shown rows were made for
 
+  /// The days this teacher teaches (1 = Monday ... 7 = Sunday).
+  Set<int> _days = {};
+
+  /// The teaching days without the weekend days of Settings > Academic.
+  Set<int> get _effDays {
+    final w = appSettings.value.weekendDays;
+    return {
+      for (final d in _days)
+        if (!w.contains(d)) d
+    };
+  }
+
   DateTime get _start2Shown =>
-      _start2 ?? _start1.add(Duration(days: (((_weeks + 1) ~/ 2) + 4) * 7));
+      _start2 ?? _start1.add(Duration(days: (_t1Weeks + 4) * 7));
 
   static final _short = DateFormat('d MMM');
   String _range(_SowRow r) => '${_short.format(r.from)} - ${_short.format(r.to)}';
@@ -40103,6 +40355,11 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
     super.initState();
     _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
     _pickOnly();
+    _applyTermDefaults('Term 1');
+    _days = {
+      for (var d = 1; d <= 7; d++)
+        if (!appSettings.value.weekendDays.contains(d)) d
+    };
     teacherScope.addListener(_autoPick); // the profile may load a moment later
   }
 
@@ -40157,7 +40414,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
     // the weeks of the chosen term(s); the last week of each term can be
     // a revision and test week
     final segs = _both
-        ? [('Term 1', (_weeks + 1) ~/ 2), ('Term 2', _weeks ~/ 2)]
+        ? [('Term 1', _t1Weeks), ('Term 2', _weeks - _t1Weeks)]
         : [(_term, _weeks)];
     final slots = <(int, String, bool, DateTime)>[];
     var wk = 0;
@@ -40247,6 +40504,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       'term': _genTerm,
       'teacherId': uid,
       'teacherName': _teacher.text.trim(),
+      'days': ([..._effDays]..sort()),
       'rows': [
         for (final r in _rows)
           {
@@ -40317,6 +40575,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       text: _genBoth ? const {0, 2, 3, 4, 5, 6, 7} : const {1, 2, 3, 4, 5, 6},
       notes: [
         'Weeks: $_weeks   |   Rows: ${_rows.length}',
+        if (_effDays.isNotEmpty) 'Teaching days: ${_acDaysText(_effDays)}',
         if (_teacher.text.trim().isNotEmpty)
           'Teacher: ${_teacher.text.trim()}',
       ],
@@ -40351,7 +40610,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             final t = v ?? 'Term 1';
             setState(() {
               _term = t;
-              _weeks = _defaultWeeks(t); // Term 1: 21, Term 2: 22, both: 43
+              _applyTermDefaults(t); // dates and weeks from Settings > Academic
             });
           }, width: 150),
           SizedBox(
@@ -40392,6 +40651,34 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
                       '${DateFormat('EEE d MMM yyyy').format(_start2Shown)}'),
                 ),
             ]),
+        const SizedBox(height: 10),
+        const Text('Days I teach',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 6),
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          for (var d = 1; d <= 7; d++)
+            FilterChip(
+              label: Text(AppSettings.weekDays[d - 1].substring(0, 3)),
+              selected: _effDays.contains(d),
+              onSelected: appSettings.value.weekendDays.contains(d)
+                  ? null // a weekend day (Settings > Academic)
+                  : (on) => setState(() {
+                if (on) {
+                  _days.add(d);
+                } else if (_effDays.length > 1) {
+                  _days.remove(d); // keep at least one day
+                }
+              }),
+            ),
+        ]),
+        if (appSettings.value.weekendDays.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+                'Weekend: ${_acDaysText(appSettings.value.weekendDays)} '
+                    '(set in Settings > Academic).',
+                style: const TextStyle(fontSize: 11.5, color: Colors.black54)),
+          ),
         const SizedBox(height: 10),
         _acField(_topics, 'Topics (one per line)',
             maxLines: 6,
@@ -40620,6 +40907,11 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   bool get wantKeepAlive => true;
 
   static const _durations = ['40', '45', '60', '80', '90'];
+
+  /// The usual lengths plus the one chosen in Settings > Academic.
+  List<String> get _durItems =>
+      ({..._durations, _duration}.toList()
+        ..sort((a, b) => int.parse(a).compareTo(int.parse(b))));
   // (key, label)
   static const _sections = <(String, String)>[
     ('objectives', 'Learning objectives'),
@@ -40635,8 +40927,8 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   ];
 
   String? _form, _subject;
-  String _duration = '40';
-  DateTime _date = _acDay(DateTime.now());
+  String _duration = '${appSettings.value.lessonMinutes}';
+  DateTime _date = _acNextWorking(_acDay(DateTime.now()));
   bool _generated = false;
   String? _error;
   final _teacher = TextEditingController();
@@ -40739,7 +41031,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
       final m = d.data() ?? const <String, dynamic>{};
       setState(() {
         final du = '${m['duration'] ?? ''}';
-        if (_durations.contains(du)) _duration = du;
+        if (int.tryParse(du) != null) _duration = du;
         _topic.text = '${m['topic'] ?? ''}';
         _subtopic.text = '${m['subtopic'] ?? ''}';
         final secs = m['sections'];
@@ -40838,12 +41130,20 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
         return;
       }
       final from = DateTime.tryParse('${row['from']}') ?? d;
-      final t = _acSplitTopic('${row['topic']}', d, from);
+      final dl = row['days'];
+      final days = dl is List
+          ? [
+        for (final e in dl)
+          if (e is num) e.toInt()
+      ]
+          : null;
+      final t = _acSplitTopic('${row['topic']}', d, from, days: days);
       _topic.text = t.topic;
       _subtopic.text = t.sub;
       _match = 'From the scheme of work: ${row['term']}, week ${row['week']} '
           '(${DateFormat('d MMM').format(from)} - '
-          '${DateFormat('d MMM').format(from.add(const Duration(days: 6)))}).';
+          '${DateFormat('d MMM').format(from.add(const Duration(days: 6)))}).'
+          '${days != null && days.isNotEmpty && !days.contains(d.weekday) ? ' This is not one of the days taught in that scheme of work (${_acDaysText(days)}).' : ''}';
     });
   }
 
@@ -40960,9 +41260,12 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   Future<void> _pickDate() async {
     final p = await showDatePicker(
       context: context,
-      initialDate: _date,
+      initialDate: _acNextWorking(_date),
       firstDate: DateTime(2020),
       lastDate: DateTime.now().add(const Duration(days: 400)),
+      // no lessons on the weekend days (Settings > Academic)
+      selectableDayPredicate: (d) =>
+      !appSettings.value.weekendDays.contains(d.weekday),
     );
     if (p == null || !mounted) return;
     setState(() => _date = _acDay(p));
@@ -41002,7 +41305,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             setState(() => _subject = v);
             _refreshFill();
           }, width: 230),
-          _acDrop('Duration (min)', _duration, _durations,
+          _acDrop('Duration (min)', _duration, _durItems,
                   (v) => setState(() => _duration = v ?? '40'),
               width: 150),
           SizedBox(
