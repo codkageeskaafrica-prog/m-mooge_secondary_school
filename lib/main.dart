@@ -15850,8 +15850,139 @@ int idsGenerated,
 int idConflicts,
 int phonesReplaced,
 int namesFixed,
-int loginKept
+int loginKept,
+int detailsUpdated
 });
+
+/// What an upload WOULD do, shown to the person before anything is saved.
+class ImportPreview {
+  final List<({String name, String cls})> newStudents;
+  final List<({String name, String cls, List<String> changes})> changed;
+  final List<String> newSections;
+  final int unchanged, skipped, noPhone;
+  const ImportPreview({
+    required this.newStudents,
+    required this.changed,
+    required this.newSections,
+    required this.unchanged,
+    required this.skipped,
+    required this.noPhone,
+  });
+  bool get isEmpty =>
+      newStudents.isEmpty && changed.isEmpty && newSections.isEmpty;
+}
+
+/// Lists what will change and asks for confirmation. true = save it.
+Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
+  if (p.isEmpty) {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Nothing to update'),
+        content: Text('Every student in the file is already saved with the '
+            'same information${p.unchanged > 0 ? ' (${p.unchanged} students)' : ''}. '
+            'Nothing was changed.'),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+    return false;
+  }
+  const maxShown = 150;
+  const small = TextStyle(fontSize: 12.5, color: Colors.black87);
+  Widget title(String t, int n) => Padding(
+    padding: const EdgeInsets.only(top: 14, bottom: 4),
+    child: Text('$t ($n)',
+        style: const TextStyle(fontWeight: FontWeight.w700)),
+  );
+  Widget more(int total) => total <= maxShown
+      ? const SizedBox.shrink()
+      : Padding(
+    padding: const EdgeInsets.only(top: 4),
+    child: Text('... and ${total - maxShown} more',
+        style: const TextStyle(fontSize: 12, color: Colors.black54)),
+  );
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Confirm changes'),
+      content: SizedBox(
+        width: 540,
+        child: SingleChildScrollView(
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                    'Nothing is saved yet. Only what is new will be written: '
+                        'new students and new or changed information. '
+                        '${p.unchanged} students already up to date are left '
+                        'as they are.',
+                    style: const TextStyle(fontSize: 13, color: Colors.black54)),
+                if (p.newSections.isNotEmpty) ...[
+                  title('New classes to create', p.newSections.length),
+                  Text(p.newSections.join(', '), style: small),
+                ],
+                if (p.newStudents.isNotEmpty) ...[
+                  title('New students to add', p.newStudents.length),
+                  for (final n in p.newStudents.take(maxShown))
+                    Text('\u2022 ${n.name}  \u2014  ${n.cls}', style: small),
+                  more(p.newStudents.length),
+                  if (p.noPhone > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                          '${p.noPhone} new students have no phone number '
+                              '(they cannot log in).',
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.black54)),
+                    ),
+                ],
+                if (p.changed.isNotEmpty) ...[
+                  title('Existing students to update', p.changed.length),
+                  for (final c in p.changed.take(maxShown))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${c.name}  \u2014  ${c.cls}',
+                                style: small.copyWith(
+                                    fontWeight: FontWeight.w600)),
+                            for (final ch in c.changes)
+                              Text('    $ch',
+                                  style: const TextStyle(
+                                      fontSize: 12, color: Colors.black87)),
+                          ]),
+                    ),
+                  more(p.changed.length),
+                ],
+                if (p.skipped > 0) ...[
+                  const SizedBox(height: 10),
+                  Text('${p.skipped} rows will be skipped (empty, invalid or '
+                      'repeated).',
+                      style: const TextStyle(
+                          fontSize: 12, color: Colors.black54)),
+                ],
+              ]),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel')),
+        FilledButton.icon(
+          onPressed: () => Navigator.pop(ctx, true),
+          icon: const Icon(Icons.check),
+          label: const Text('Apply changes'),
+        ),
+      ],
+    ),
+  );
+  return ok == true;
+}
 
 String importSummaryText(ImportOutcome r) {
   final l = <String>[
@@ -15867,6 +15998,9 @@ String importSummaryText(ImportOutcome r) {
     if (r.phonesReplaced > 0)
       '\u2022 Phone numbers replaced for ${r.phonesReplaced}.',
     if (r.namesFixed > 0) '\u2022 Name corrected for ${r.namesFixed}.',
+    if (r.detailsUpdated > 0)
+      '\u2022 Gender / Primary school / EMIS ID / Certificate saved or '
+          'updated for ${r.detailsUpdated} students.',
     if (r.loginKept > 0)
       '\u2022 ${r.loginKept} students already have a login: the phone number '
           'they log in with was kept as the first one.',
@@ -16002,6 +16136,11 @@ class StudentInfo {
 
   /// When the student was added (null while the server time is pending).
   final DateTime? createdAt;
+
+  /// Details that can come from the uploaded list ('' = not known):
+  /// Male / Female, the primary school, the EMIS ID, and how the student
+  /// joined (Certificate / Transfer).
+  final String gender, primarySchool, emisId, certificate;
   const StudentInfo(
       {required this.id,
         required this.name,
@@ -16010,6 +16149,10 @@ class StudentInfo {
         this.phones = const [],
         this.accountUid = '',
         this.studentNo = '',
+        this.gender = '',
+        this.primarySchool = '',
+        this.emisId = '',
+        this.certificate = '',
         this.createdAt});
 
   /// For lists and reports: all numbers on one line, '' when there is none.
@@ -17336,7 +17479,8 @@ class SchoolService {
   /// Student name). Missing sections are created. A student that is already
   /// saved (same class + name) is NOT added again: it is updated with the
   /// data of the file (Student ID, phone numbers, name).
-  Future<ImportOutcome> importFile(PlatformFile file) async {
+  Future<ImportOutcome?> importFile(PlatformFile file,
+      {Future<bool> Function(ImportPreview p)? confirm}) async {
     final bytes = file.bytes;
     if (bytes == null) throw Exception('Could not read the file.');
     final ext = (file.extension ?? '').toLowerCase();
@@ -17429,6 +17573,71 @@ class SchoolService {
         caseSensitive: false);
     final skipCols = <int>{};
     int? nameCol;
+
+    // Extra columns: Gender, Primary school, EMIS ID, Certificate / Transfer.
+    // They are never the student name, a phone number or the Student ID.
+    final extraHead = <String, RegExp>{
+      'gender': RegExp(r'gender|gendar|\bsex\b|jins|الجنس', caseSensitive: false),
+      'primarySchool': RegExp(
+          r'primary|elementary|previous\s*school|former\s*school|last\s*school|dugsiga',
+          caseSensitive: false),
+      'emisId': RegExp(r'emis', caseSensitive: false),
+      'certificate': RegExp(r'certificate|certificat|transfer|shahaado|شهادة|تحويل',
+          caseSensitive: false),
+    };
+    final extraCols = <String, int>{};
+    for (var i = 0; i < table.length && i < 5; i++) {
+      for (var j = 0; j < table[i].length; j++) {
+        for (final e in extraHead.entries) {
+          if (!extraCols.containsKey(e.key) &&
+              !extraCols.containsValue(j) &&
+              e.value.hasMatch(table[i][j])) {
+            extraCols[e.key] = j;
+          }
+        }
+      }
+      if (extraCols.isNotEmpty) break;
+    }
+    skipCols.addAll(extraCols.values);
+    String normGender(String v) {
+      final t = v.trim().toLowerCase();
+      if (t.isEmpty) return '';
+      if (RegExp(r'^(m|male|boy|lab|ragga|ذكر)$').hasMatch(t)) return 'Male';
+      if (RegExp(r'^(f|female|girl|dumar|dhedig|أنثى|انثى)$').hasMatch(t)) {
+        return 'Female';
+      }
+      return v.trim();
+    }
+
+    String normCert(String v) {
+      final t = v.trim().toLowerCase();
+      if (t.isEmpty) return '';
+      if (t.startsWith('cert')) return 'Certificate';
+      if (t.startsWith('trans')) return 'Transfer';
+      return v.trim();
+    }
+
+    Map<String, String> extrasOfRow(List<String> row) {
+      String at(String k) {
+        final j = extraCols[k];
+        return j == null || j >= row.length ? '' : row[j].trim();
+      }
+
+      return {
+        'gender': normGender(at('gender')),
+        'primarySchool': at('primarySchool'),
+        'emisId': cleanStudentNo(at('emisId')),
+        'certificate': normCert(at('certificate')),
+      };
+    }
+
+    const extraLabels = {
+      'gender': 'Gender',
+      'primarySchool': 'Primary school',
+      'emisId': 'EMIS ID',
+      'certificate': 'Certificate/Transfer',
+    };
+
     for (var i = 0; i < table.length && i < 5; i++) {
       final row = table[i];
       var found = false;
@@ -17467,6 +17676,7 @@ class SchoolService {
     List<String> phonesOfRow(List<String> row) {
       final out = <String>[];
       for (var j = 0; j < row.length; j++) {
+        if (extraCols.containsValue(j)) continue; // e.g. the EMIS ID
         if (phoneCols.isNotEmpty && !phoneCols.contains(j)) continue;
         for (final p in phonesIn(row[j])) {
           if (!out.contains(p)) out.add(p);
@@ -17483,7 +17693,9 @@ class SchoolService {
     final idCols = <int>{};
     for (var i = 0; i < table.length && i < 5; i++) {
       for (var j = 0; j < table[i].length; j++) {
-        if (!phoneCols.contains(j) && idHeadRe.hasMatch(table[i][j])) {
+        if (!phoneCols.contains(j) &&
+            !extraCols.containsValue(j) &&
+            idHeadRe.hasMatch(table[i][j])) {
           idCols.add(j);
         }
       }
@@ -17537,14 +17749,24 @@ class SchoolService {
     var newSections = 0, newStudents = 0, skipped = 0;
     var updated = 0, noPhone = 0;
 
-    // A student that is already saved is updated with the data of the file.
-    void syncExisting(
-        String docId, String fileName, List<String> phones, List<String> row) {
+    // What the upload will do, shown to the person before saving.
+    final pvNew = <({String name, String cls})>[];
+    final pvChanged = <({String name, String cls, List<String> changes})>[];
+    final pvSections = <String>[];
+    var detailsUpdated = 0;
+
+    // A student that is already saved: only what is new or different in the
+    // file is written (an empty cell never erases saved data).
+    void syncExisting(String docId, String fileName, List<String> phones,
+        List<String> row, String cls) {
       final d = stuData[docId] ?? const <String, dynamic>{};
       final upd = <String, Object?>{};
-      if (fileName.isNotEmpty && '${d['name'] ?? ''}' != fileName) {
+      final ch = <String>[];
+      final curName = '${d['name'] ?? ''}';
+      if (fileName.isNotEmpty && curName != fileName) {
         upd['name'] = fileName;
         namesFixed++;
+        ch.add('Name: $curName \u2192 $fileName');
       }
       if (phones.isNotEmpty) {
         final curPhones = _phoneList(d['phones'], d['phone']);
@@ -17560,14 +17782,38 @@ class SchoolService {
           upd['phone'] = next.first;
           upd['username'] = next.first;
           phonesReplaced++;
+          ch.add('Phone: ${curPhones.isEmpty ? '(none)' : curPhones.join(' / ')}'
+              ' \u2192 ${next.join(' / ')}');
         }
       }
-      upd.addAll(noFields(docId, row));
+      final noBefore = stuNo[docId]?.no;
+      final nf = noFields(docId, row);
+      upd.addAll(nf);
+      if (nf.isNotEmpty) {
+        ch.add('Student ID: ${noBefore ?? '(none)'} \u2192 ${nf['studentNo']}'
+            '${nf['studentNoAuto'] == true ? ' (generated)' : ''}');
+      }
+      var exChanged = false;
+      for (final e in extrasOfRow(row).entries) {
+        if (e.value.isEmpty) continue;
+        final cur = '${d[e.key] ?? ''}'.trim();
+        if (cur == e.value) continue;
+        upd[e.key] = e.value;
+        ch.add('${extraLabels[e.key]}: ${cur.isEmpty ? '(empty)' : cur}'
+            ' \u2192 ${e.value}');
+        exChanged = true;
+      }
+      if (exChanged) detailsUpdated++;
       if (upd.isEmpty) {
         unchanged++;
         return;
       }
       updated++;
+      pvChanged.add((
+      name: fileName.isNotEmpty ? fileName : curName,
+      cls: cls,
+      changes: ch
+      ));
       writes.add((b) => b.update(_students.doc(docId), {
         ...upd,
         'updatedBy': _uid,
@@ -17578,7 +17824,10 @@ class SchoolService {
     for (var i = 0; i < table.length; i++) {
       final row = table[i];
       if (row.every((c) => c.trim().isEmpty)) continue;
-      final parsed = _parseRow(row, skipCols: skipCols, nameCol: nameCol);
+      final parsed = _parseRow(
+          [for (var j = 0; j < row.length; j++) extraCols.containsValue(j) ? '' : row[j]],
+          skipCols: skipCols,
+          nameCol: nameCol);
       if (parsed == null) {
         if (i > 0) skipped++; // the first row is normally the header
         continue;
@@ -17595,7 +17844,8 @@ class SchoolService {
         final alt = classStudents[ck];
         if (alt != null) {
           if (handled.add(alt.id)) {
-            syncExisting(alt.id, name, phonesOfRow(row), row);
+            syncExisting(alt.id, name, phonesOfRow(row), row,
+                SectionInfo.code(form, section));
           } else {
             skipped++;
           }
@@ -17609,6 +17859,7 @@ class SchoolService {
         secIds[key] = newId;
         id = newId;
         newSections++;
+        pvSections.add(SectionInfo.code(form, section));
         writes.add((b) => b.set(ref, {
           'form': form,
           'name': section,
@@ -17626,7 +17877,7 @@ class SchoolService {
         // Already saved in this section: it is UPDATED, not added again.
         final old = existingDocs['$sid|$lname'];
         if (old != null && handled.add(old.id)) {
-          syncExisting(old.id, name, phones, row);
+          syncExisting(old.id, name, phones, row, thisClass);
           continue;
         }
         skipped++;
@@ -17649,8 +17900,10 @@ class SchoolService {
       }
       classesWithName.add(thisClass);
       newStudents++;
+      pvNew.add((name: name, cls: thisClass));
       if (phones.isEmpty) noPhone++;
       final nn = noForNew(row);
+      final exNew = extrasOfRow(row);
       addedLog.add({
         'type': 'added',
         'studentName': name,
@@ -17665,6 +17918,10 @@ class SchoolService {
         'phones': phones,
         // the first phone number is the username and the password
         'username': phones.isEmpty ? '' : phones.first,
+        ...{
+          for (final e in exNew.entries)
+            if (e.value.isNotEmpty) e.key: e.value
+        },
         'createdBy': _uid,
         'createdAt': FieldValue.serverTimestamp(),
       }));
@@ -17672,6 +17929,18 @@ class SchoolService {
     if (writes.isEmpty && skipped == 0 && unchanged == 0) {
       throw Exception(
           'No valid rows found. The columns must be: Form, Section, Student name.');
+    }
+    // Show what will change and ask before anything is saved.
+    if (confirm != null) {
+      final ok = await confirm(ImportPreview(
+        newStudents: pvNew,
+        changed: pvChanged,
+        newSections: pvSections,
+        unchanged: unchanged,
+        skipped: skipped,
+        noPhone: noPhone,
+      ));
+      if (!ok) return null; // cancelled: nothing was saved
     }
     for (var i = 0; i < writes.length; i += 400) {
       final batch = _db.batch();
@@ -17694,7 +17963,8 @@ class SchoolService {
     idConflicts: idConflicts,
     phonesReplaced: phonesReplaced,
     namesFixed: namesFixed,
-    loginKept: loginKept);
+    loginKept: loginKept,
+    detailsUpdated: detailsUpdated);
   }
 
   /// Deletes the section together with its students and attendance records.
@@ -17926,6 +18196,10 @@ class SchoolService {
               phones: _phoneList(d.data()['phones'], d.data()['phone']),
               accountUid: '${d.data()['accountUid'] ?? ''}',
               studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
+              gender: '${d.data()['gender'] ?? ''}'.trim(),
+              primarySchool: '${d.data()['primarySchool'] ?? ''}'.trim(),
+              emisId: '${d.data()['emisId'] ?? ''}'.trim(),
+              certificate: '${d.data()['certificate'] ?? ''}'.trim(),
               createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
       ]);
 
@@ -19326,8 +19600,12 @@ class _SectionsToolsState extends State<_SectionsTools> {
                 'comma. The FIRST phone number becomes the student\'s '
                 'username and password.\n\n'
                 'Every class in the file (1A, 1B, 2C, 4B...) is created '
-                'automatically if it does not exist yet. '
-                'Students that are already in a section are skipped.',
+                'automatically if it does not exist yet.\n\n'
+                'Optional columns: Gender, Primary school, EMIS ID and '
+                'Certificate/Transfer.\n\n'
+                'If you upload the list again, only what is new is saved. '
+                'Before anything is saved you will see exactly what will '
+                'change, and you can cancel.',
           ),
         ),
         actions: [
@@ -19352,7 +19630,9 @@ class _SectionsToolsState extends State<_SectionsTools> {
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final r = await widget.service.importFile(res.files.first);
+      final r = await widget.service.importFile(res.files.first,
+          confirm: (p) async => mounted && await showImportPreview(context, p));
+      if (r == null) return; // cancelled or nothing to update
       if (mounted) await showImportOutcome(context, r);
 // every uploaded student with a phone number gets the login now
       if (mounted) {
@@ -20258,17 +20538,21 @@ class _StudentsScreenState extends State<StudentsScreen> {
           child: Text(
             'Choose an Excel (.xlsx) or CSV file. '
                 'Use these columns: the class, the student name and the phone number:\n\n'
-                'Class  |  Student name  |  Phone\n'
-                '1A  |  Ali Hassan  |  0634123456\n'
-                '1B  |  Amina Yusuf  |  0634765432\n'
-                '2C  |  Omar Abdi  |  0634111222\n\n'
+                'Class  |  Student name  |  Phone  |  Gender  |  Primary school  |  EMIS ID  |  Certificate/Transfer\n'
+                '1A  |  Ali Hassan  |  0634123456  |  Male  |  Hodan Primary  |  102345  |  Certificate\n'
+                '1B  |  Amina Yusuf  |  0634765432  |  Female  |  Nasteexo Primary  |  102346  |  Transfer\n\n'
+                'Gender, Primary school, EMIS ID and Certificate/Transfer are '
+                'optional columns.\n\n'
                 'Separate Form | Section | Student name columns also work.\n\n'
                 'Add a Phone column (Phone, Mobile or Tel) to save the phone '
                 'numbers. The FIRST phone number becomes the student\'s '
                 'username and password.\n\n'
                 'A class that does not exist yet (1A, 2C, 4B...) is created '
-                'automatically. Students that are already in a section are '
-                'skipped, so it is safe to upload the same file again.\n\n'
+                'automatically.\n\n'
+                'If you upload the list again, only what is new is saved: new '
+                'students and new or changed information of students who are '
+                'already saved. Before anything is saved you will see exactly '
+                'what will change, and you can cancel.\n\n'
                 'Tip: use the download button to get an empty template.',
           ),
         ),
@@ -20293,7 +20577,9 @@ class _StudentsScreenState extends State<StudentsScreen> {
     if (res == null || res.files.isEmpty || !mounted) return;
     setState(() => _busy = true);
     try {
-      final r = await _service.importFile(res.files.first);
+      final r = await _service.importFile(res.files.first,
+          confirm: (p) async => mounted && await showImportPreview(context, p));
+      if (r == null) return; // cancelled or nothing to update
       if (mounted) await showImportOutcome(context, r);
 // every uploaded student with a phone number gets the login now
       if (mounted) {
@@ -20326,16 +20612,20 @@ class _StudentsScreenState extends State<StudentsScreen> {
 
   Future<void> _exportList(
       List<StudentInfo> shown, Map<String, SectionInfo> secById) {
-    final b = StringBuffer('Class,Student name,Phone\r\n');
+    final b = StringBuffer('Class,Student name,Phone,Gender,Primary school,'
+        'EMIS ID,Certificate/Transfer\r\n');
     for (final s in shown) {
       b.write('${_csvCell(secById[s.sectionId]?.label ?? '')},'
-          '${_csvCell(s.name)},${_csvCell(s.phone)}\r\n');
+          '${_csvCell(s.name)},${_csvCell(s.phone)},${_csvCell(s.gender)},'
+          '${_csvCell(s.primarySchool)},${_csvCell(s.emisId)},'
+          '${_csvCell(s.certificate)}\r\n');
     }
     return _saveCsv('Students-${DateTime.now().year}.csv', b.toString());
   }
 
   Future<void> _template() =>
-      _saveCsv('Students-template.csv', 'Class,Student name,Phone\r\n');
+      _saveCsv('Students-template.csv',
+          'Class,Student name,Phone,Gender,Primary school,EMIS ID,Certificate/Transfer\r\n');
 
 // ---------------- Screen ----------------
   Widget _frame(Widget body,
