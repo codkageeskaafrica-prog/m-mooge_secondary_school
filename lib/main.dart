@@ -18121,6 +18121,50 @@ class SchoolService {
     return ids;
   }
 
+  /// Adds ONE student with every detail. An empty Student ID is generated.
+  Future<String> addStudentFull({
+    required String sectionId,
+    required String name,
+    String studentNo = '',
+    String gender = '',
+    String phoneText = '',
+    String primarySchool = '',
+    String emisId = '',
+    String certificate = '',
+  }) async {
+    final phones = phonesIn(phoneText);
+    final custom = studentNo.trim();
+    final no = custom.isNotEmpty
+        ? custom
+        : (await freshStudentNos(1)).first;
+    final ref = _students.doc();
+    await ref.set({
+      'studentNo': no,
+      'studentNoAuto': custom.isEmpty,
+      'sectionId': sectionId,
+      'name': name.trim(),
+      'gender': gender,
+      'phone': phones.isEmpty ? '' : phones.first,
+      'phones': phones,
+      'username': phones.isEmpty ? '' : phones.first,
+      'primarySchool': primarySchool.trim(),
+      'emisId': emisId.trim(),
+      'certificate': certificate,
+      'createdBy': _uid,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    final label = (await _sectionLabels())[sectionId] ?? '';
+    await logStudentEvents([
+      {
+        'type': 'added',
+        'studentId': ref.id,
+        'studentName': name.trim(),
+        'to': label,
+      }
+    ]);
+    return ref.id;
+  }
+
   Future<void> deleteStudent(String id) async {
     Map<String, dynamic>? m;
     try {
@@ -20049,101 +20093,190 @@ class _StudentsScreenState extends State<StudentsScreen> {
       _toast('There are no sections yet. Upload a student list first.');
       return;
     }
-    final c = TextEditingController();
     var sectionId =
     secs.any((s) => s.id == presetId) ? presetId! : secs.first.id;
-    final res = await showDialog<({String sectionId, List<String> names})>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('Add students'),
-          content: SizedBox(
-            width: 380,
-            child: SingleChildScrollView(
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                DropdownButtonFormField<String>(
-                  value: sectionId,
-                  decoration: const InputDecoration(
-                      labelText: 'Class / section',
-                      border: OutlineInputBorder()),
-                  items: [
-                    for (final s in secs)
-                      DropdownMenuItem(value: s.id, child: Text(s.fullName)),
-                  ],
-                  onChanged: (v) => setD(() => sectionId = v ?? sectionId),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: c,
-                  autofocus: true,
-                  minLines: 4,
-                  maxLines: 10,
-                  keyboardType: TextInputType.multiline,
-                  textCapitalization: TextCapitalization.words,
-                  decoration: const InputDecoration(
-                    labelText: 'Student names',
-                    helperText: 'One student per line. Add the phone after a '
-                        'comma: Ali Hassan, 0634123456',
-                    helperMaxLines: 3,
-                    border: OutlineInputBorder(),
+    var addMore = true;
+    while (addMore && mounted) {
+      addMore = false;
+      final nameC = TextEditingController();
+      final idC = TextEditingController();
+      final phoneC = TextEditingController();
+      final schoolC = TextEditingController();
+      final emisC = TextEditingController();
+      var gender = '';
+      var cert = '';
+      String? err;
+      final res = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setD) => AlertDialog(
+            title: const Text('Add student'),
+            content: SizedBox(
+              width: 420,
+              child: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  DropdownButtonFormField<String>(
+                    value: sectionId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Class / section',
+                        border: OutlineInputBorder()),
+                    items: [
+                      for (final s in secs)
+                        DropdownMenuItem(
+                            value: s.id, child: Text(s.fullName)),
+                    ],
+                    onChanged: (v) => setD(() => sectionId = v ?? sectionId),
                   ),
-                ),
-              ]),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: nameC,
+                    autofocus: true,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: InputDecoration(
+                        labelText: 'Full name *',
+                        errorText: err,
+                        border: const OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    value: gender,
+                    decoration: const InputDecoration(
+                        labelText: 'Gender', border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: '', child: Text('Not set')),
+                      DropdownMenuItem(value: 'Male', child: Text('Male')),
+                      DropdownMenuItem(
+                          value: 'Female', child: Text('Female')),
+                    ],
+                    onChanged: (v) => setD(() => gender = v ?? ''),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: idC,
+                    decoration: const InputDecoration(
+                        labelText: 'Student ID',
+                        helperText: 'Leave empty to generate it',
+                        border: OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: phoneC,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                        labelText: 'Phone numbers',
+                        helperText: 'Separate several numbers with a comma. '
+                            'The first one is the username / password.',
+                        helperMaxLines: 3,
+                        border: OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: schoolC,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                        labelText: 'Primary school',
+                        border: OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: emisC,
+                    decoration: const InputDecoration(
+                        labelText: 'EMIS ID', border: OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    value: cert,
+                    decoration: const InputDecoration(
+                        labelText: 'Certificate / Transfer',
+                        border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: '', child: Text('Not set')),
+                      DropdownMenuItem(
+                          value: 'Certificate', child: Text('Certificate')),
+                      DropdownMenuItem(
+                          value: 'Transfer', child: Text('Transfer')),
+                    ],
+                    onChanged: (v) => setD(() => cert = v ?? ''),
+                  ),
+                ]),
+              ),
             ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel')),
+              TextButton(
+                onPressed: () {
+                  if (nameC.text.trim().isEmpty) {
+                    setD(() => err = 'Enter the student name');
+                    return;
+                  }
+                  addMore = true;
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('Add & next'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (nameC.text.trim().isEmpty) {
+                    setD(() => err = 'Enter the student name');
+                    return;
+                  }
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('Add'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('Cancel')),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, (
-              sectionId: sectionId,
-              names: [
-                for (final l in c.text.split('\n'))
-                  if (l.trim().isNotEmpty) l.trim(),
-              ],
-              )),
-              child: const Text('Add'),
-            ),
-          ],
         ),
-      ),
-    );
-    c.dispose();
-    if (res == null || res.names.isEmpty || !mounted) return;
-// Skip names that are already in that section (and repeated lines).
-    final seen = <String>{
-      for (final s in all)
-        if (s.sectionId == res.sectionId) s.name.trim().toLowerCase(),
-    };
-    ({String name, String phone}) parseLine(String l) {
-      final m = RegExp(r'^(.*?)\s*[,;|\t]\s*(.+)$').firstMatch(l);
-      return m == null
-          ? (name: l.trim(), phone: '')
-          : (name: m[1]!.trim(), phone: m[2]!);
-    }
+      );
+      final name = nameC.text.trim();
+      final stuNo = idC.text.trim();
+      final phoneText = phoneC.text.trim();
+      final school = schoolC.text.trim();
+      final emis = emisC.text.trim();
+      nameC.dispose();
+      idC.dispose();
+      phoneC.dispose();
+      schoolC.dispose();
+      emisC.dispose();
+      if (res != true || name.isEmpty || !mounted) return;
 
-    final fresh = [
-      for (final l in res.names)
-        if (parseLine(l).name.isNotEmpty &&
-            seen.add(parseLine(l).name.toLowerCase()))
-          parseLine(l),
-    ];
-    final skipped = res.names.length - fresh.length;
-    if (fresh.isEmpty) {
-      _toast('Nothing added: ${skipped == 1 ? 'that student is' : 'those students are'} already in the section.');
-      return;
-    }
-    try {
-      final newIds = await _service.addStudentsWithPhones(res.sectionId, fresh);
-      _toast('Added ${fresh.length} student${fresh.length == 1 ? '' : 's'}'
-          '${skipped > 0 ? ' ($skipped already there, skipped)' : ''}');
-// every student with a phone number gets the login right away
-      if (mounted && fresh.any((x) => phonesIn(x.phone).isNotEmpty)) {
-        await runAccountCreation(context, ids: newIds, quiet: true);
+      final dupName = all.any((s) =>
+      s.sectionId == sectionId &&
+          s.name.trim().toLowerCase() == name.toLowerCase());
+      if (dupName) {
+        _toast('$name is already in that section.');
+        addMore = false;
+        return;
       }
-    } catch (e) {
-      _toast('Failed: ${_err(e)}');
+      if (stuNo.isNotEmpty &&
+          all.any((s) => s.studentNo.toLowerCase() == stuNo.toLowerCase())) {
+        _toast('Student ID $stuNo is already used by another student.');
+        addMore = false;
+        return;
+      }
+      try {
+        final id = await _service.addStudentFull(
+          sectionId: sectionId,
+          name: name,
+          studentNo: stuNo,
+          gender: gender,
+          phoneText: phoneText,
+          primarySchool: school,
+          emisId: emis,
+          certificate: cert,
+        );
+        _toast('Added $name');
+        // a student with a phone number gets the login right away
+        if (mounted && phonesIn(phoneText).isNotEmpty) {
+          await runAccountCreation(context, ids: [id], quiet: true);
+        }
+      } catch (e) {
+        _toast('Failed: ${_err(e)}');
+        return;
+      }
     }
   }
 
@@ -23070,6 +23203,9 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     const orange = Color(0xFFE67E22);
     const purple = Color(0xFF8E44AD);
     final gender = '${m['gender'] ?? ''}'.trim();
+    final primarySchool = '${m['primarySchool'] ?? ''}'.trim();
+    final emisId = '${m['emisId'] ?? ''}'.trim();
+    final certificate = '${m['certificate'] ?? ''}'.trim();
     final created = m['createdAt'] as Timestamp?;
     final updated = m['updatedAt'] as Timestamp?;
     return Card(
@@ -23159,6 +23295,13 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
                     : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [for (final p in phones) _tv(p)])),
+            _tile(Icons.school_outlined, green, 'Primary school',
+                _tv(primarySchool.isEmpty ? 'Not set' : primarySchool)),
+            _tile(Icons.numbers, green, 'EMIS ID',
+                _tv(emisId.isEmpty ? 'Not set' : emisId)),
+            _tile(Icons.workspace_premium_outlined, green,
+                'Certificate / Transfer',
+                _tv(certificate.isEmpty ? 'Not set' : certificate)),
             _tile(
                 Icons.event_available_outlined,
                 green,
