@@ -7067,8 +7067,9 @@ class AssignmentService {
     }
   }
 
-  /// Stamps the general letterhead + footer on the file and saves it as one
-  /// more assignment of this subject and form.
+  /// Saves the file as one more assignment of this subject and form.
+  /// A PDF is saved exactly as it is (no letterhead / footer is added);
+  /// Word files and images still get the school letterhead + footer.
   Future<void> upload({
     required String subject,
     required String form,
@@ -7077,38 +7078,48 @@ class AssignmentService {
     required PlatformFile file,
     void Function(String status)? onStatus,
   }) async {
-    final letterhead = await exams.getLetterhead();
-    if (letterhead == null) {
-      throw Exception(
-          'No school letterhead yet. Tap the image icon at the top to upload it first.');
-    }
     final bytes = file.bytes;
     if (bytes == null) throw Exception('Could not read file bytes.');
-    final isDocx = (file.extension ?? '').toLowerCase() == 'docx';
+    final ext = (file.extension ?? '').toLowerCase();
+    final isDocx = ext == 'docx';
+    final isPdf = ext == 'pdf';
     final footer = footerFor(subject, form, teacher);
 
-    onStatus?.call('Adding letterhead and footer...');
-    final Uint8List stamped = isDocx
-        ? await exams.stampDocx(
-        docx: bytes,
-        letterhead: letterhead,
-        footer: footer,
-        heading: null,
-        autoFormat: false,
-        numberQuestions: false,
-        includeLogo: false)
-        : await exams.stampDocument(
-        file: file,
-        letterhead: letterhead,
-        footer: footer,
-        includeLogo: false);
+    final Uint8List stamped;
+    if (isPdf) {
+      // uploaded directly, untouched
+      stamped = bytes;
+    } else {
+      final letterhead = await exams.getLetterhead();
+      if (letterhead == null) {
+        throw Exception(
+            'No school letterhead yet. Tap the image icon at the top to upload it first.');
+      }
+      onStatus?.call('Adding letterhead and footer...');
+      stamped = isDocx
+          ? await exams.stampDocx(
+          docx: bytes,
+          letterhead: letterhead,
+          footer: footer,
+          heading: null,
+          autoFormat: false,
+          numberQuestions: false,
+          includeLogo: false)
+          : await exams.stampDocument(
+          file: file,
+          letterhead: letterhead,
+          footer: footer,
+          includeLogo: false);
+    }
 
     final baseName = file.name.replaceAll(RegExp(r'\.[^.]+$'), '');
-    final fileName = isDocx ? file.name : '$baseName.pdf';
+    final fileName = (isDocx || isPdf) ? file.name : '$baseName.pdf';
     final kb = (stamped.length / 1024).round();
     if (stamped.length > maxBytes) {
-      throw Exception(
-          'File is too large ($kb KB after adding the letterhead). The limit is '
+      throw Exception(isPdf
+          ? 'File is too large ($kb KB). The limit is '
+              '${maxBytes ~/ (1024 * 1024)} MB. Please compress the PDF.'
+          : 'File is too large ($kb KB after adding the letterhead). The limit is '
               '${maxBytes ~/ (1024 * 1024)} MB. Please make its pictures smaller '
               'or use a smaller letterhead image.');
     }
@@ -7154,6 +7165,26 @@ class AssignmentService {
       name,
       (d['contentType'] as String?) ?? 'application/octet-stream',
     );
+  }
+
+  /// Sends one assignment straight to the printer (PDF files). Word files
+  /// cannot be printed from the app: they must be downloaded.
+  Future<void> printOne(AssignmentRecord r) async {
+    final d = (await _files.doc(r.id).get()).data();
+    if (d == null || d['dataBase64'] == null) {
+      throw Exception('The file was not found.');
+    }
+    final stored = ((d['fileName'] as String?) ?? r.fileName).toLowerCase();
+    final type = '${d['contentType'] ?? ''}'.toLowerCase();
+    if (!stored.endsWith('.pdf') && !type.contains('pdf')) {
+      throw Exception(
+          'Word files cannot be printed from here. Download it and print '
+              'it from Word.');
+    }
+    final bytes = await _readBytes(r.id, d);
+    final name = '${_clean(r.form)}-${_clean(r.subject)}-'
+        '${_clean(r.title.isEmpty ? 'Assignment' : r.title)}';
+    await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
   }
 
   Future<void> delete(AssignmentRecord r) async {
@@ -7752,6 +7783,14 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
   Future<void> _preview() async {
     final f = _file;
     if (f == null) return;
+    if ((f.extension ?? '').toLowerCase() == 'pdf' && f.bytes != null) {
+      // a PDF is uploaded as it is: preview the file itself
+      await showDialog(
+        context: context,
+        builder: (_) => PreviewDialog(bytes: f.bytes!),
+      );
+      return;
+    }
     setState(() {
       _busy = true;
       _status = 'Building preview...';
@@ -7837,6 +7876,14 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
     }
   }
 
+  Future<void> _print(AssignmentRecord r) async {
+    try {
+      await widget.service.printOne(r);
+    } catch (e) {
+      _toast(_err(e));
+    }
+  }
+
   Future<void> _delete(AssignmentRecord r) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -7879,6 +7926,11 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
               ].join(' · '),
               overflow: TextOverflow.ellipsis),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(
+              tooltip: 'Print this assignment',
+              icon: const Icon(Icons.print),
+              onPressed: _busy ? null : () => _print(r),
+            ),
             IconButton(
               tooltip: 'Download',
               icon: const Icon(Icons.download),
@@ -7996,9 +8048,10 @@ class _AssignmentDialogState extends State<AssignmentDialog> {
             ),
             const SizedBox(height: 6),
             const Text(
-              'Word (.docx) recommended; PDF and images also work. The school '
-                  'letterhead and the footer are added automatically to every '
-                  'page. You can upload as many assignments as you need.',
+              'PDF files are uploaded exactly as they are (no letterhead or '
+                  'footer is added). Word (.docx) files and images get the '
+                  'school letterhead and the footer on every page. You can '
+                  'upload as many assignments as you need.',
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
             if (_status != null) ...[
