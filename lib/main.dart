@@ -3532,7 +3532,7 @@ class _UploadDialogState extends State<UploadDialog> {
     if (ok != true || !mounted) return;
     final r = widget.record;
     await _run(
-          () => widget.service.upload(
+      () => widget.service.upload(
         current: r,
         file: f,
         footer: _footer.text.trim(),
@@ -3664,156 +3664,156 @@ class _UploadDialogState extends State<UploadDialog> {
               LinearProgressIndicator(value: _progress),
             ],
             if (!_teacherOnly) ...[
-              const Divider(height: 24),
-              StreamBuilder<List<TeacherInfo>>(
-                stream: _teachers,
-                builder: (context, snap) {
-                  final all = snap.data ?? const <TeacherInfo>[];
-                  // Teachers of this subject + form first; if nobody is
-                  // assigned yet, every teaching person of the Teachers tab.
-                  final mine = [
-                    for (final t in all)
-                      if (t.isTeaching &&
-                          (t.assignments[r.subject]?.contains(r.form) ?? false))
-                        t
-                  ];
-                  final list = mine.isNotEmpty
-                      ? mine
-                      : [for (final t in all) if (t.isTeaching) t];
-                  String? sel = list.any((t) => t.id == _teacherId)
-                      ? _teacherId
-                      : null;
-                  // old record saved with a typed name: match it by name
-                  if (sel == null &&
-                      _teacherId.isEmpty &&
-                      _teacher.text.trim().isNotEmpty) {
-                    final m = list.where((t) =>
-                    t.name.trim().toLowerCase() ==
-                        _teacher.text.trim().toLowerCase());
-                    if (m.isNotEmpty) {
-                      sel = m.first.id;
-                      _teacherId = m.first.id;
-                    }
+            const Divider(height: 24),
+            StreamBuilder<List<TeacherInfo>>(
+              stream: _teachers,
+              builder: (context, snap) {
+                final all = snap.data ?? const <TeacherInfo>[];
+                // Teachers of this subject + form first; if nobody is
+                // assigned yet, every teaching person of the Teachers tab.
+                final mine = [
+                  for (final t in all)
+                    if (t.isTeaching &&
+                        (t.assignments[r.subject]?.contains(r.form) ?? false))
+                      t
+                ];
+                final list = mine.isNotEmpty
+                    ? mine
+                    : [for (final t in all) if (t.isTeaching) t];
+                String? sel = list.any((t) => t.id == _teacherId)
+                    ? _teacherId
+                    : null;
+                // old record saved with a typed name: match it by name
+                if (sel == null &&
+                    _teacherId.isEmpty &&
+                    _teacher.text.trim().isNotEmpty) {
+                  final m = list.where((t) =>
+                  t.name.trim().toLowerCase() ==
+                      _teacher.text.trim().toLowerCase());
+                  if (m.isNotEmpty) {
+                    sel = m.first.id;
+                    _teacherId = m.first.id;
                   }
-                  final legacy = sel == null && _teacher.text.trim().isNotEmpty;
-                  return DropdownButtonFormField<String>(
-                    // ignore: deprecated_member_use
-                    value: sel,
-                    isExpanded: true,
-                    items: [
-                      for (final t in list)
-                        DropdownMenuItem(
-                            value: t.id,
-                            child: Text(t.name, overflow: TextOverflow.ellipsis)),
-                    ],
-                    onChanged: _busy
-                        ? null
-                        : (id) {
-                      final t = list.firstWhere((x) => x.id == id);
-                      setState(() {
-                        _teacherId = t.id;
-                        _teacher.text = t.name;
-                        _footer.text = _buildFooter(t.name);
-                      });
-                    },
-                    decoration: InputDecoration(
-                      labelText: 'Teacher (from the Teachers tab)',
-                      prefixIcon: const Icon(Icons.person),
-                      border: const OutlineInputBorder(),
-                      helperMaxLines: 2,
-                      helperText: !snap.hasData
-                          ? 'Loading teachers...'
-                          : list.isEmpty
-                          ? 'No teacher yet. Add them in Teachers first.'
-                          : legacy
-                          ? '"${_teacher.text}" is not in the Teachers tab. Please pick the teacher.'
-                          : mine.isNotEmpty
-                          ? 'Teachers of ${r.subject} · ${r.form}'
-                          : 'Nobody is assigned to ${r.subject} · ${r.form} yet: showing all teachers',
-                    ),
-                  );
-                },
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _footer,
-                readOnly: true,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: 'Footer (auto-generated)',
-                  helperText: 'Built from subject, form and teacher name',
-                  filled: true,
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              Row(children: [
-                Expanded(
-                  child: TextField(
-                    controller: _marks,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      labelText: 'Marks',
-                      hintText: _heading?.marks,
-                      border: const OutlineInputBorder(),
-                    ),
+                }
+                final legacy = sel == null && _teacher.text.trim().isNotEmpty;
+                return DropdownButtonFormField<String>(
+                  // ignore: deprecated_member_use
+                  value: sel,
+                  isExpanded: true,
+                  items: [
+                    for (final t in list)
+                      DropdownMenuItem(
+                          value: t.id,
+                          child: Text(t.name, overflow: TextOverflow.ellipsis)),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (id) {
+                    final t = list.firstWhere((x) => x.id == id);
+                    setState(() {
+                      _teacherId = t.id;
+                      _teacher.text = t.name;
+                      _footer.text = _buildFooter(t.name);
+                    });
+                  },
+                  decoration: InputDecoration(
+                    labelText: 'Teacher (from the Teachers tab)',
+                    prefixIcon: const Icon(Icons.person),
+                    border: const OutlineInputBorder(),
+                    helperMaxLines: 2,
+                    helperText: !snap.hasData
+                        ? 'Loading teachers...'
+                        : list.isEmpty
+                        ? 'No teacher yet. Add them in Teachers first.'
+                        : legacy
+                        ? '"${_teacher.text}" is not in the Teachers tab. Please pick the teacher.'
+                        : mine.isNotEmpty
+                        ? 'Teachers of ${r.subject} · ${r.form}'
+                        : 'Nobody is assigned to ${r.subject} · ${r.form} yet: showing all teachers',
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _time,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      labelText: 'Allowed time',
-                      hintText: _heading?.defaultTimeFor(r.subject),
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                ),
-              ]),
-              const Padding(
-                padding: EdgeInsets.only(top: 4),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    'Leave Marks / Allowed time empty to use the general values.',
-                    style: TextStyle(fontSize: 11, color: Colors.black54),
+                );
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _footer,
+              readOnly: true,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Footer (auto-generated)',
+                helperText: 'Built from subject, form and teacher name',
+                filled: true,
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: _marks,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Marks',
+                    hintText: _heading?.marks,
+                    border: const OutlineInputBorder(),
                   ),
                 ),
               ),
-              CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: _addHeading,
-                onChanged: _busy
-                    ? null
-                    : (v) => setState(() => _addHeading = v ?? true),
-                title: const Text('Add exam heading table on the first page'),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 2,
+                child: TextField(
+                  controller: _time,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Allowed time',
+                    hintText: _heading?.defaultTimeFor(r.subject),
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
               ),
-              CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: _autoFormat,
-                onChanged: _busy
-                    ? null
-                    : (v) => setState(() => _autoFormat = v ?? true),
-                title: const Text('Titles and questions bold, options (a, b, c, d) regular'),
+            ]),
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Leave Marks / Allowed time empty to use the general values.',
+                  style: TextStyle(fontSize: 11, color: Colors.black54),
+                ),
               ),
-              CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: _numberQuestions,
-                onChanged: (_busy || !_autoFormat)
-                    ? null
-                    : (v) => setState(() => _numberQuestions = v ?? true),
-                title: const Text('Number the questions 1. 2. 3. in each part'),
-              ),
-              if (_addHeading && preview != null) _headingPreview(preview),
+            ),
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _addHeading,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _addHeading = v ?? true),
+              title: const Text('Add exam heading table on the first page'),
+            ),
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _autoFormat,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _autoFormat = v ?? true),
+              title: const Text('Titles and questions bold, options (a, b, c, d) regular'),
+            ),
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _numberQuestions,
+              onChanged: (_busy || !_autoFormat)
+                  ? null
+                  : (v) => setState(() => _numberQuestions = v ?? true),
+              title: const Text('Number the questions 1. 2. 3. in each part'),
+            ),
+            if (_addHeading && preview != null) _headingPreview(preview),
             ],
           ]),
         ),
@@ -3824,33 +3824,33 @@ class _UploadDialogState extends State<UploadDialog> {
           child: const Text('Cancel'),
         ),
         if (!_teacherOnly) ...[
-          if (r.received)
-            TextButton(
-              onPressed: _busy
-                  ? null
-                  : () => _run(() => widget.service.markPending(r),
-                  'Marked as pending'),
-              child: const Text('Mark pending'),
-            ),
+        if (r.received)
           TextButton(
             onPressed: _busy
                 ? null
-                : () => _run(
-                  () => widget.service.saveDetails(
-                  r.subject, r.form, _footer.text.trim(),
-                  _teacher.text.trim(),
-                  teacherId: _teacherId,
-                  marks: _marks.text.trim(),
-                  allowedTime: _time.text.trim()),
-              'Saved',
-            ),
-            child: const Text('Save details'),
+                : () => _run(() => widget.service.markPending(r),
+                'Marked as pending'),
+            child: const Text('Mark pending'),
           ),
-          OutlinedButton.icon(
-            onPressed: _busy ? null : _preview,
-            icon: const Icon(Icons.visibility),
-            label: const Text('Preview'),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () => _run(
+                () => widget.service.saveDetails(
+                r.subject, r.form, _footer.text.trim(),
+                _teacher.text.trim(),
+                teacherId: _teacherId,
+                marks: _marks.text.trim(),
+                allowedTime: _time.text.trim()),
+            'Saved',
           ),
+          child: const Text('Save details'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _busy ? null : _preview,
+          icon: const Icon(Icons.visibility),
+          label: const Text('Preview'),
+        ),
         ],
       ],
     );
@@ -5611,9 +5611,9 @@ class ExamLayoutService {
   /// "deletedStudents" (a backup) and then deleted.
   static Future<int> removeDuplicateStudents({required bool remove}) async {
     final secs = await _step('reading collection "sections"',
-            () => _db.collection('sections').get());
+        () => _db.collection('sections').get());
     final stu = await _step('reading collection "students"',
-            () => _db.collection('students').get());
+        () => _db.collection('students').get());
     final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
     String norm(String n) {
       final w = n
@@ -5676,9 +5676,9 @@ class ExamLayoutService {
   /// layout of [exam].
   static Future<void> save(String exam) async {
     final secs = await _step('reading collection "sections"',
-            () => _db.collection('sections').get());
+        () => _db.collection('sections').get());
     final stu = await _step('reading collection "students"',
-            () => _db.collection('students').get());
+        () => _db.collection('students').get());
     await _step('writing collection "examLayouts"', () => _ref(exam).set({
       'exam': exam,
       'sections': jsonEncode([
@@ -5708,7 +5708,7 @@ class ExamLayoutService {
     final secsCol = _db.collection('sections');
     final secs = await _step('reading collection "sections"', () => secsCol.get());
     final stu = await _step('reading collection "students"',
-            () => _db.collection('students').get());
+        () => _db.collection('students').get());
     final infos = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
     final byId = {for (final i in infos) i.id: i};
 
@@ -5813,9 +5813,9 @@ class ExamLayoutService {
     final tIds = {for (final t in tSecs) '${t['id']}'};
     final secsCol = _db.collection('sections');
     final curSecs =
-    await _step('reading collection "sections"', () => secsCol.get());
+        await _step('reading collection "sections"', () => secsCol.get());
     final curStu = await _step('reading collection "students"',
-            () => _db.collection('students').get());
+        () => _db.collection('students').get());
     final curInfo = {for (final x in curSecs.docs) x.id: SectionInfo.fromDoc(x)};
 
     // 1) the section documents of that exam (same ids as when saved)
@@ -5952,14 +5952,14 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
                 Text(
                     hasLayout
                         ? 'The sections of "$leaving" are saved and the '
-                        'sections of "$exam" (classes, divided sections and '
-                        'the section of every student) are brought back.'
+                            'sections of "$exam" (classes, divided sections and '
+                            'the section of every student) are brought back.'
                         : '"$exam" has no sections of its own yet, so it starts '
-                        'with ZERO divided sections: every class is whole '
-                        'again and you can divide the classes for "$exam". '
-                        'The sections of "$leaving" stay saved and come back '
-                        'when you switch to it. Each exam keeps its own '
-                        'sections.',
+                            'with ZERO divided sections: every class is whole '
+                            'again and you can divide the classes for "$exam". '
+                            'The sections of "$leaving" stay saved and come back '
+                            'when you switch to it. Each exam keeps its own '
+                            'sections.',
                     style: const TextStyle(fontSize: 12.5)),
               ],
               const SizedBox(height: 14),
@@ -13478,7 +13478,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _appNameCard() => _card('App name', Icons.badge_outlined, [
     const Text(
         'The name shown on the sign-in page, the home page and the exam '
-            'table. Everyone sees the new name.',
+        'table. Everyone sees the new name.',
         style: _hint),
     const SizedBox(height: 12),
     TextField(
@@ -15657,9 +15657,9 @@ List<_DrTable> _loginIssueTables(StudentAccountsResult r) {
   final tables = <_DrTable>[];
   if (r.noPhoneRows.isNotEmpty) {
     final l = [...r.noPhoneRows]..sort((a, b) {
-      final c = by(a[1], b[1]);
-      return c != 0 ? c : by(a[0], b[0]);
-    });
+        final c = by(a[1], b[1]);
+        return c != 0 ? c : by(a[0], b[0]);
+      });
     tables.add(_DrTable(
       title: 'Without phone number',
       headers: const ['No.', 'Student name', 'Class'],
@@ -15777,13 +15777,13 @@ Future<void> runAccountCreation(BuildContext context,
             ],
             if (r != null && r.noPhoneList.isNotEmpty) ...[
               ('Students without a phone number (${r.noPhoneList.length}):',
-              true),
+                  true),
               for (final n in r.noPhoneList) ('\u2022 $n', false),
             ],
             if (r != null && r.duplicates.isNotEmpty) ...[
               ('Duplicate students - same name saved more than once '
                   '(${r.duplicates.length}):',
-              true),
+                  true),
               for (final n in r.duplicates) ('\u2022 $n', false),
             ],
           ];
@@ -19221,18 +19221,18 @@ class _StudentsScreenState extends State<StudentsScreen> {
         final withAcc = list.where((e) => hasAcc[e.key] == true).length;
         final without = list.length - withAcc;
         Widget chip(String label, int n, Color c) => Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-              color: c.withOpacity(0.10),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: c.withOpacity(0.4))),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Text('$n',
-                style: TextStyle(
-                    fontSize: 20, fontWeight: FontWeight.w800, color: c)),
-            Text(label, style: const TextStyle(fontSize: 12)),
-          ]),
-        );
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                  color: c.withOpacity(0.10),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: c.withOpacity(0.4))),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text('$n',
+                    style: TextStyle(
+                        fontSize: 20, fontWeight: FontWeight.w800, color: c)),
+                Text(label, style: const TextStyle(fontSize: 12)),
+              ]),
+            );
         // rows of the table (all classes) or the students without account
         final rows = <Widget>[];
         if (sel == 'All') {
@@ -19682,14 +19682,14 @@ class _StudentsScreenState extends State<StudentsScreen> {
       for (final s in students)
         if (s.phoneText.isEmpty && secById.containsKey(s.sectionId)) s
     ]..sort((a, b) {
-      final c = secById[a.sectionId]!
-          .label
-          .toLowerCase()
-          .compareTo(secById[b.sectionId]!.label.toLowerCase());
-      return c != 0
-          ? c
-          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-    });
+        final c = secById[a.sectionId]!
+            .label
+            .toLowerCase()
+            .compareTo(secById[b.sectionId]!.label.toLowerCase());
+        return c != 0
+            ? c
+            : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
     if (list.isEmpty) return const SizedBox.shrink();
     List<_DrTable> tables() {
       final groups = <String, List<StudentInfo>>{};
@@ -24624,7 +24624,7 @@ class DailyAttendanceReport {
               final why = rs is Map ? attendanceReasonText(rs[s['id']]) : '';
               absentOn.putIfAbsent('${r['date']}', () => []).add(
                   '${r['session'] == 'pm' ? 'B' : 'A'}'
-                      '${why.isEmpty ? '' : ' - $why'}');
+                  '${why.isEmpty ? '' : ' - $why'}');
             } else {
               pr++;
             }
@@ -25010,7 +25010,7 @@ class DailyAttendanceReport {
   // ---------------- PDF (and Print) ----------------
   static Future<Uint8List> pdf(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-        bool singleSheet = false}) async {
+      bool singleSheet = false}) async {
     final doc = pw.Document();
     final lb = schoolLogo.value.bytes;
     final logo = lb == null ? null : pw.MemoryImage(lb);
@@ -25051,52 +25051,52 @@ class DailyAttendanceReport {
         ]);
     // Title band, table and notes of ONE table.
     List<pw.Widget> tableBody(_DrTable tb) => [
-      pw.Container(
-        width: double.infinity,
-        color: navy,
-        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-        child: pw.Text(_t(tb.title),
-            style: pw.TextStyle(
-                color: PdfColors.white,
-                fontSize: 12,
-                fontWeight: pw.FontWeight.bold)),
-      ),
-      pw.SizedBox(height: 6),
-      pw.Table(
-        border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
-        columnWidths: {
-          for (var i = 0; i < tb.weights.length; i++)
-            i: pw.FlexColumnWidth(tb.weights[i]),
-        },
-        children: [
-          pw.TableRow(children: [
-            for (var c = 0; c < tb.headers.length; c++)
-              cell(tb.headers[c], tb.left.contains(c), head: true),
-          ]),
-          for (var r = 0; r < tb.rows.length; r++)
-            pw.TableRow(children: [
-              for (var c = 0; c < tb.rows[r].length; c++)
-                cell(tb.rows[r][c], tb.left.contains(c),
-                    zebra: r.isOdd,
-                    color: tb.rows[r][c] == 'Absent'
-                        ? PdfColors.red800
-                        : (tb.rows[r][c] == 'Present'
-                        ? PdfColors.green800
-                        : (tb.rows[r][c] == 'Leave'
-                        ? PdfColors.blue800
-                        : null))),
-            ]),
-        ],
-      ),
-      pw.SizedBox(height: 8),
-      for (final n in tb.notes)
-        pw.Padding(
-          padding: const pw.EdgeInsets.only(top: 2),
-          child: pw.Text(_t(n),
-              style: pw.TextStyle(
-                  fontSize: 10, fontWeight: pw.FontWeight.bold)),
-        ),
-    ];
+          pw.Container(
+            width: double.infinity,
+            color: navy,
+            padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            child: pw.Text(_t(tb.title),
+                style: pw.TextStyle(
+                    color: PdfColors.white,
+                    fontSize: 12,
+                    fontWeight: pw.FontWeight.bold)),
+          ),
+          pw.SizedBox(height: 6),
+          pw.Table(
+            border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+            columnWidths: {
+              for (var i = 0; i < tb.weights.length; i++)
+                i: pw.FlexColumnWidth(tb.weights[i]),
+            },
+            children: [
+              pw.TableRow(children: [
+                for (var c = 0; c < tb.headers.length; c++)
+                  cell(tb.headers[c], tb.left.contains(c), head: true),
+              ]),
+              for (var r = 0; r < tb.rows.length; r++)
+                pw.TableRow(children: [
+                  for (var c = 0; c < tb.rows[r].length; c++)
+                    cell(tb.rows[r][c], tb.left.contains(c),
+                        zebra: r.isOdd,
+                        color: tb.rows[r][c] == 'Absent'
+                            ? PdfColors.red800
+                            : (tb.rows[r][c] == 'Present'
+                            ? PdfColors.green800
+                            : (tb.rows[r][c] == 'Leave'
+                            ? PdfColors.blue800
+                            : null))),
+                ]),
+            ],
+          ),
+          pw.SizedBox(height: 8),
+          for (final n in tb.notes)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(top: 2),
+              child: pw.Text(_t(n),
+                  style: pw.TextStyle(
+                      fontSize: 10, fontWeight: pw.FontWeight.bold)),
+            ),
+        ];
     if (singleSheet) {
       // ONE continuous document: heading once, then every table one after
       // the other (a new page starts only when the page is really full).
@@ -25131,7 +25131,7 @@ class DailyAttendanceReport {
   // ---------------- Excel ----------------
   static Uint8List xlsx(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-        bool singleSheet = false}) {
+      bool singleSheet = false}) {
     const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     String col(int i) {
       var n = i + 1;
@@ -25173,8 +25173,8 @@ class DailyAttendanceReport {
     final groups = singleSheet && tables.isNotEmpty
         ? <List<_DrTable>>[tables]
         : <List<_DrTable>>[
-      for (final t in tables) [t]
-    ];
+            for (final t in tables) [t]
+          ];
     for (final group in groups) {
       final cols = group.map((t) => t.headers.length).reduce((a, b) => a > b ? a : b);
       final rows = StringBuffer();
@@ -25334,7 +25334,7 @@ class DailyAttendanceReport {
   // ---------------- Word ----------------
   static Uint8List docx(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-        bool singleSheet = false}) {
+      bool singleSheet = false}) {
     String x(String t) => ExamService._xml(_t(t));
     const ns =
         'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
@@ -26224,7 +26224,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     );
     if (res == null || !mounted) return;
     setState(
-            () => _rClasses = res.length == classes.length ? <String>{} : res);
+        () => _rClasses = res.length == classes.length ? <String>{} : res);
   }
 
   /// Entry | Report (only the administrator has the Report).
@@ -36089,7 +36089,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
               onTap: () => setState(() => _emptyOpen = !_emptyOpen),
               child: Container(
                 padding:
-                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFDECEA),
                   borderRadius: BorderRadius.circular(20),
@@ -36128,26 +36128,26 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                   borderRadius: BorderRadius.circular(16),
                   onTap: () => _showEmptyStudents(sub),
                   child: Container(
-                    padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: (emptyBySubject[sub] ?? 0) > 0
-                          ? const Color(0xFFFDECEA)
-                          : const Color(0xFFE8F5E9),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                          width: _emptyBy == sub ? 3 : 1,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: (emptyBySubject[sub] ?? 0) > 0
+                        ? const Color(0xFFFDECEA)
+                        : const Color(0xFFE8F5E9),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                        width: _emptyBy == sub ? 3 : 1,
+                        color: (emptyBySubject[sub] ?? 0) > 0
+                            ? const Color(0xFFC62828)
+                            : const Color(0xFF2E7D32)),
+                  ),
+                  child: Text('$sub ${emptyBySubject[sub] ?? 0}',
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
                           color: (emptyBySubject[sub] ?? 0) > 0
                               ? const Color(0xFFC62828)
-                              : const Color(0xFF2E7D32)),
-                    ),
-                    child: Text('$sub ${emptyBySubject[sub] ?? 0}',
-                        style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color: (emptyBySubject[sub] ?? 0) > 0
-                                ? const Color(0xFFC62828)
-                                : const Color(0xFF2E7D32))),
+                              : const Color(0xFF2E7D32))),
                   ),
                 ),
               InkWell(
@@ -36155,7 +36155,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 onTap: () => _showEmptyStudents('*'),
                 child: Container(
                   padding:
-                  const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                   decoration: BoxDecoration(
                     color: const Color(0xFFC62828),
                     borderRadius: BorderRadius.circular(16),
@@ -39811,22 +39811,22 @@ class _TeachersScreenState extends State<TeachersScreen> {
       }
     }
     final roleBadge = Container(
-      padding: const EdgeInsets.symmetric(
-          horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(
-        color: rs.color.withAlpha(26),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(rs.icon, size: 14, color: rs.color),
-        const SizedBox(width: 4),
-        Text(t.role,
-            style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: rs.color)),
-      ]),
-    );
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 9, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: rs.color.withAlpha(26),
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Icon(rs.icon, size: 14, color: rs.color),
+                              const SizedBox(width: 4),
+                              Text(t.role,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: rs.color)),
+                            ]),
+                          );
     return SizedBox(
       width: width,
       child: Card(
@@ -40180,9 +40180,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     with AutomaticKeepAliveClientMixin {
   String? _term; // null = the current term
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _schemes =
-  FirebaseFirestore.instance.collection('schemesOfWork').snapshots();
+      FirebaseFirestore.instance.collection('schemesOfWork').snapshots();
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _plans =
-  FirebaseFirestore.instance.collection('lessonPlans').snapshots();
+      FirebaseFirestore.instance.collection('lessonPlans').snapshots();
 
   @override
   bool get wantKeepAlive => true;
@@ -40202,27 +40202,27 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
         const SizedBox(height: 4),
         const Text(
             'Administrators only. For every form and subject: how far the '
-                'scheme of work has gone this term and how many of those weeks '
-                'have a saved lesson plan.',
+            'scheme of work has gone this term and how many of those weeks '
+            'have a saved lesson plan.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
         const SizedBox(height: 12),
         StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _schemes,
           builder: (context, sSnap) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: _plans,
-                builder: (context, pSnap) {
-                  final err = sSnap.error ?? pSnap.error;
-                  if (err != null) return Text('Could not load the progress: $err');
-                  if (!sSnap.hasData || !pSnap.hasData) {
-                    return const Padding(
-                      padding: EdgeInsets.all(32),
-                      child: Center(child: CircularProgressIndicator()),
-                    );
-                  }
-                  return _body(sSnap.data!, pSnap.data!);
-                },
-              ),
+            stream: _plans,
+            builder: (context, pSnap) {
+              final err = sSnap.error ?? pSnap.error;
+              if (err != null) return Text('Could not load the progress: $err');
+              if (!sSnap.hasData || !pSnap.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+              return _body(sSnap.data!, pSnap.data!);
+            },
+          ),
         ),
       ],
     );
@@ -40335,9 +40335,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     ].toSet().toList();
 
     List<_SowProgress> at(String f, String sub) => [
-      for (final x in list)
-        if (x.form == f && x.subject == sub) x
-    ];
+          for (final x in list)
+            if (x.form == f && x.subject == sub) x
+        ];
 
     final missing = [
       for (final f in forms)
@@ -40348,51 +40348,51 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     final planCount = list.fold<int>(0, (a, x) => a + x.plans);
 
     Widget summary(String title, String value, IconData icon, Color c) => Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(icon, color: c, size: 28),
-          const SizedBox(width: 10),
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(title,
-                style:
-                const TextStyle(fontSize: 12, color: Colors.black54)),
-            Text(value,
-                style: const TextStyle(
-                    fontSize: 15, fontWeight: FontWeight.w700)),
-          ]),
-        ]),
-      ),
-    );
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(icon, color: c, size: 28),
+              const SizedBox(width: 10),
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title,
+                    style:
+                        const TextStyle(fontSize: 12, color: Colors.black54)),
+                Text(value,
+                    style: const TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.w700)),
+              ]),
+            ]),
+          ),
+        );
 
     Widget cell(Widget child, {Color? bg, double w = 128}) => Container(
-      width: w,
-      height: 66,
-      alignment: Alignment.center,
-      color: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: child,
-    );
+          width: w,
+          height: 66,
+          alignment: Alignment.center,
+          color: bg,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: child,
+        );
 
     Widget head(String t, {double w = 128}) => Container(
-      width: w,
-      height: 40,
-      alignment: Alignment.center,
-      color: Theme.of(context).colorScheme.primaryContainer,
-      child: Text(t,
-          style: const TextStyle(fontWeight: FontWeight.w700),
-          textAlign: TextAlign.center),
-    );
+          width: w,
+          height: 40,
+          alignment: Alignment.center,
+          color: Theme.of(context).colorScheme.primaryContainer,
+          child: Text(t,
+              style: const TextStyle(fontWeight: FontWeight.w700),
+              textAlign: TextAlign.center),
+        );
 
     Widget bar(double? v, Color c) => ClipRRect(
-      borderRadius: BorderRadius.circular(4),
-      child: LinearProgressIndicator(
-          value: v ?? 0,
-          minHeight: 6,
-          color: c,
-          backgroundColor: c.withOpacity(.15)),
-    );
+          borderRadius: BorderRadius.circular(4),
+          child: LinearProgressIndicator(
+              value: v ?? 0,
+              minHeight: 6,
+              color: c,
+              backgroundColor: c.withOpacity(.15)),
+        );
 
     Widget matrixCell(String f, String sub) {
       final l = at(f, sub);
@@ -40436,7 +40436,7 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
           child: Center(
               child: Text(
                   'No scheme of work has been saved yet.\n'
-                      'Teachers save them in the Scheme of work tab.',
+                  'Teachers save them in the Scheme of work tab.',
                   textAlign: TextAlign.center)),
         )
       else ...[
@@ -40485,8 +40485,8 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
         const SizedBox(height: 6),
         const Text(
             'Week a/b = weeks of the scheme that have started / all weeks. '
-                'LP x/y = started weeks that have at least one saved lesson plan '
-                'for that form and subject. Green 80%+, orange 50%+, red below.',
+            'LP x/y = started weeks that have at least one saved lesson plan '
+            'for that form and subject. Green 80%+, orange 50%+, red below.',
             style: TextStyle(fontSize: 12, color: Colors.black54)),
         const SizedBox(height: 18),
         const Text('By teacher (furthest behind first)',
@@ -40543,9 +40543,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
                     const SizedBox(height: 6),
                     Text(
                         'Topics filled: ${x.filled}/${x.total}  ·  '
-                            'Lesson plans saved: ${x.plans}  ·  '
-                            'Last lesson plan: ${x.lastPlan.isEmpty ? 'none' : x.lastPlan}'
-                            '${x.current.isEmpty ? '' : '\nThis week: ${x.current}'}',
+                        'Lesson plans saved: ${x.plans}  ·  '
+                        'Last lesson plan: ${x.lastPlan.isEmpty ? 'none' : x.lastPlan}'
+                        '${x.current.isEmpty ? '' : '\nThis week: ${x.current}'}',
                         style: const TextStyle(
                             fontSize: 12, color: Colors.black54)),
                   ]),
@@ -41360,7 +41360,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   String get _period =>
       '$_genForm  |  $_genSubject  |  $_genTerm'
-          '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
+      '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
 
   List<_DrTable> _tables() => [
     _DrTable(
@@ -41524,21 +41524,21 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             label: const Text('Save'),
           ),
           _ReportMenuButton(
-            allowScoped: true,
-            enabled: _rows.isNotEmpty,
-            label: 'Download / print',
-            fileName: () =>
-                _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
-            build: () async => DailyAttendanceReport.pdf(
-                _tables(), _period,
-                title: 'SCHEME OF WORK'),
-            buildXlsx: () async => DailyAttendanceReport.xlsx(
-                _tables(), _period,
-                title: 'SCHEME OF WORK'),
-            buildDocx: () async => DailyAttendanceReport.docx(
-                _tables(), _period,
-                title: 'SCHEME OF WORK'),
-          ),
+              allowScoped: true,
+              enabled: _rows.isNotEmpty,
+              label: 'Download / print',
+              fileName: () =>
+                  _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
+              build: () async => DailyAttendanceReport.pdf(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+              buildXlsx: () async => DailyAttendanceReport.xlsx(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+              buildDocx: () async => DailyAttendanceReport.docx(
+                  _tables(), _period,
+                  title: 'SCHEME OF WORK'),
+            ),
         ]),
         for (final r in _rows)
           Card(
@@ -41552,19 +41552,19 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
                     Expanded(
                       child: Wrap(spacing: 6, runSpacing: 4, children: [
                         if (_genBoth)
-                          Chip(
-                            visualDensity: VisualDensity.compact,
-                            label: Text(r.term,
-                                style: const TextStyle(
-                                    fontSize: 12, fontWeight: FontWeight.w700)),
-                          ),
                         Chip(
                           visualDensity: VisualDensity.compact,
-                          avatar: const Icon(Icons.event, size: 14),
-                          label: Text(_range(r),
-                              style: const TextStyle(fontSize: 12)),
+                          label: Text(r.term,
+                              style: const TextStyle(
+                                  fontSize: 12, fontWeight: FontWeight.w700)),
                         ),
-                      ]),
+                      Chip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.event, size: 14),
+                        label: Text(_range(r),
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                    ]),
                     ),
                     _moveButtons(r),
                   ]),
@@ -42200,20 +42200,20 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             label: const Text('Save'),
           ),
           _ReportMenuButton(
-            allowScoped: true,
-            enabled: _generated,
-            label: 'Download / print',
-            fileName: () => _safeFile(
-                'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
-            build: () async => LessonPlanReport.pdf(_details(), _planRows(),
-                'Lesson plan - ${_topic.text.trim()}', _period),
-            buildXlsx: () async => DailyAttendanceReport.xlsx(
-                _tables(), _period,
-                title: 'LESSON PLAN'),
-            buildDocx: () async => DailyAttendanceReport.docx(
-                _tables(), _period,
-                title: 'LESSON PLAN'),
-          ),
+              allowScoped: true,
+              enabled: _generated,
+              label: 'Download / print',
+              fileName: () => _safeFile(
+                  'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
+              build: () async => LessonPlanReport.pdf(_details(), _planRows(),
+                  'Lesson plan - ${_topic.text.trim()}', _period),
+              buildXlsx: () async => DailyAttendanceReport.xlsx(
+                  _tables(), _period,
+                  title: 'LESSON PLAN'),
+              buildDocx: () async => DailyAttendanceReport.docx(
+                  _tables(), _period,
+                  title: 'LESSON PLAN'),
+            ),
         ]),
         if (_generated)
           for (final s in _sections)
