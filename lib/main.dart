@@ -377,6 +377,331 @@ class ZipImportPlan {
   const ZipImportPlan({required this.items, required this.skipped});
 }
 
+// ======================= ACADEMIC YEARS =======================
+// Every academic year has its own students, classes, exams, results,
+// attendance, discipline ... The year the school started with keeps living
+// in the original collections (so nothing old is moved or lost); every other
+// year is stored under  years/<year>/<collection>.  Users, teachers and the
+// general settings are shared by all years.
+
+/// '' = the base year (the original collections). Changing it rebuilds the app.
+final ValueNotifier<String> activeYear = ValueNotifier<String>('');
+
+/// The year that lives in the original collections, e.g. 2026-2027.
+final ValueNotifier<String> baseYear = ValueNotifier<String>('');
+
+/// All the years that were opened so far (newest first).
+final ValueNotifier<List<String>> knownYears =
+ValueNotifier<List<String>>(const []);
+
+/// The year the whole school works in (set by the administrator only).
+/// '' = the base year.
+final ValueNotifier<String> systemYear = ValueNotifier<String>('');
+
+/// True when this person picked a year for themselves only (they do not
+/// follow the school's year until they pick it again).
+bool _personalYear = false;
+String _yearUid = '';
+
+/// True only for the administrator. Every system-wide switch checks this.
+bool get isSystemAdmin => teacherScope.value.isAdmin;
+StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _yearSub;
+
+/// The year shown on screen.
+String get shownYear =>
+    activeYear.value.isNotEmpty ? activeYear.value : baseYear.value;
+
+extension YearScope on FirebaseFirestore {
+  /// A collection that belongs to one academic year.
+  CollectionReference<Map<String, dynamic>> yearCol(String name) {
+    final y = activeYear.value;
+    if (y.isEmpty || y == baseYear.value) return collection(name);
+    return collection('years').doc(y).collection(name);
+  }
+}
+
+final RegExp _yearFormat = RegExp(r'^(\d{4})-(\d{4})$');
+
+bool validYearName(String y) {
+  final m = _yearFormat.firstMatch(y.trim());
+  if (m == null) return false;
+  return int.parse(m.group(2)!) == int.parse(m.group(1)!) + 1;
+}
+
+/// Reads the list of years (and which one is the base year).
+Future<void> loadYears() async {
+  try {
+    final ref =
+    FirebaseFirestore.instance.collection('settings').doc('years');
+    final d = await ref.get();
+    final m = d.data() ?? {};
+    var base = '${m['base'] ?? ''}'.trim();
+    if (base.isEmpty) {
+      base = (await ExamService().getHeading()).academicYear.trim();
+      try {
+        await ref.set({
+          'base': base,
+          'list': [base]
+        }, SetOptions(merge: true));
+      } catch (_) {}
+    }
+    final list = <String>{
+      base,
+      if (m['list'] is List)
+        for (final e in m['list'] as List)
+          if ('$e'.trim().isNotEmpty) '$e'.trim(),
+    }.toList()
+      ..sort((a, b) => b.compareTo(a));
+    baseYear.value = base;
+    knownYears.value = list;
+    systemYear.value = '${m['active'] ?? ''}'.trim();
+  } catch (_) {
+    if (baseYear.value.isEmpty) {
+      baseYear.value = (await ExamService().getHeading().catchError(
+              (_) => const ExamHeading()))
+          .academicYear
+          .trim();
+    }
+    if (knownYears.value.isEmpty && baseYear.value.isNotEmpty) {
+      knownYears.value = [baseYear.value];
+    }
+  }
+}
+
+/// Follows the school's year live (the administrator changes it for all).
+/// Called when the home screen opens.
+Future<void> startYearSync() async {
+  await Future<void>.delayed(Duration.zero); // never change it mid-build
+  final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+  final newPerson = uid != _yearUid;
+  if (newPerson) {
+    // a different person signed in: forget the last person's choice
+    _yearUid = uid;
+    _personalYear = false;
+    activeYear.value = '';
+  }
+  await loadYears();
+  if (newPerson && uid.isNotEmpty) {
+    // a non-admin gets back the year saved on their own profile
+    final mine = await _loadMyYear(uid);
+    final school =
+    systemYear.value.isEmpty ? baseYear.value : systemYear.value;
+    if (mine.isNotEmpty && knownYears.value.contains(mine) && mine != school) {
+      _personalYear = true;
+      _openYear(mine == baseYear.value ? '' : mine);
+    }
+  }
+  _applySystemYear();
+  await _yearSub?.cancel();
+  _yearSub = FirebaseFirestore.instance
+      .collection('settings')
+      .doc('years')
+      .snapshots()
+      .listen((d) {
+    final m = d.data() ?? {};
+    final b = '${m['base'] ?? ''}'.trim();
+    if (b.isNotEmpty) baseYear.value = b;
+    if (m['list'] is List) {
+      final l = <String>{
+        baseYear.value,
+        for (final e in m['list'] as List)
+          if ('$e'.trim().isNotEmpty) '$e'.trim(),
+      }.where((e) => e.isNotEmpty).toList()
+        ..sort((a, c) => c.compareTo(a));
+      knownYears.value = l;
+    }
+    systemYear.value = '${m['active'] ?? ''}'.trim();
+    _applySystemYear();
+  }, onError: (_) {});
+}
+
+void _applySystemYear() {
+  if (_personalYear) return;
+  final sys = systemYear.value;
+  _openYear(sys.isEmpty || sys == baseYear.value ? '' : sys);
+}
+
+/// Administrator: change the year for the whole school.
+Future<void> setSchoolYear(String year) async {
+  if (!isSystemAdmin) return; // only the administrator
+  final y = year.trim();
+  _personalYear = false;
+  systemYear.value = y == baseYear.value ? '' : y;
+  _openYear(systemYear.value);
+  try {
+    await FirebaseFirestore.instance.collection('settings').doc('years').set({
+      'base': baseYear.value,
+      'active': y == baseYear.value ? '' : y,
+    }, SetOptions(merge: true));
+  } catch (_) {}
+}
+
+/// Everybody else: look at another year on this screen only.
+void switchMyYear(String year) {
+  if (isSystemAdmin) return; // the administrator uses setSchoolYear
+  final y = year.trim();
+  final next = (y == baseYear.value) ? '' : y;
+  _personalYear = next != systemYear.value;
+  _openYear(next);
+  _saveMyYear(_personalYear ? (y.isEmpty ? baseYear.value : y) : '');
+}
+
+/// Keeps the year this person picked on THEIR OWN profile (users/{uid}), so
+/// it is remembered the next time they sign in and nobody else is affected.
+/// '' = follow the school's year again.
+Future<void> _saveMyYear(String year) async {
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) return;
+  try {
+    await FirebaseFirestore.instance.collection('users').doc(uid).set({
+      'viewYear': year.isEmpty ? FieldValue.delete() : year,
+    }, SetOptions(merge: true));
+  } catch (_) {} // not saved: it still works for this session
+}
+
+/// The year this person saved on their own profile ('' = none). The
+/// administrator never has one: the admin's year is the school's year.
+Future<String> _loadMyYear(String uid) async {
+  try {
+    final d =
+    await FirebaseFirestore.instance.collection('users').doc(uid).get();
+    final m = d.data();
+    if (m == null || m['role'] == 'admin') return '';
+    return '${m['viewYear'] ?? ''}'.trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+/// Open another academic year: everything on screen reloads from that year.
+void _openYear(String next) {
+  if (next == activeYear.value) return;
+  ResultService.resetYearCaches();
+  SchoolService.sectionFormById.clear();
+  _AcademicStore.cache.clear();
+  activeYear.value = next;
+}
+
+/// Adds a new year to the list (and remembers it for everyone).
+Future<void> addYear(String year) async {
+  if (!isSystemAdmin) return; // only the administrator
+  final y = year.trim();
+  if (!validYearName(y)) return;
+  if (!knownYears.value.contains(y)) {
+    knownYears.value = [...knownYears.value, y]
+      ..sort((a, b) => b.compareTo(a));
+  }
+  try {
+    await FirebaseFirestore.instance.collection('settings').doc('years').set({
+      'base': baseYear.value,
+      'list': FieldValue.arrayUnion([y]),
+    }, SetOptions(merge: true));
+  } catch (_) {}
+}
+
+Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
+  await loadYears();
+  if (!context.mounted) return;
+  final ctl = TextEditingController();
+  String? err;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: Text(admin ? 'Switch academic year' : 'Look at another year'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                  admin
+                      ? 'Each year has its own students, classes, exams, '
+                      'results and attendance. The year you pick here is '
+                      'used by the whole school.'
+                      : 'Only the administrator changes the school\'s year. '
+                      'What you pick here is saved on your profile only '
+                      'and nobody else is affected.',
+                  style: const TextStyle(fontSize: 13, color: Colors.black54)),
+              const SizedBox(height: 10),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(children: [
+                    for (final y in knownYears.value)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                            y == shownYear
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            color: Theme.of(ctx).colorScheme.primary),
+                        title: Text(y,
+                            style: TextStyle(
+                                fontWeight: y == shownYear
+                                    ? FontWeight.w800
+                                    : FontWeight.w500)),
+                        subtitle: Text([
+                          if (y == baseYear.value) 'Original records',
+                          if (y ==
+                              (systemYear.value.isEmpty
+                                  ? baseYear.value
+                                  : systemYear.value))
+                            'School year',
+                        ].join(' · ')),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          if (admin) {
+                            setSchoolYear(y);
+                          } else {
+                            switchMyYear(y);
+                          }
+                        },
+                      ),
+                  ]),
+                ),
+              ),
+              if (admin) ...[
+                const Divider(),
+                TextField(
+                  controller: ctl,
+                  decoration: InputDecoration(
+                    labelText: 'Open a new year (e.g. 2027-2028)',
+                    errorText: err,
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close')),
+          if (admin)
+            FilledButton(
+              onPressed: () async {
+                final y = ctl.text.trim();
+                if (!validYearName(y)) {
+                  setD(() => err = 'Use the form 2027-2028');
+                  return;
+                }
+                await addYear(y);
+                if (ctx.mounted) Navigator.pop(ctx);
+                await setSchoolYear(y);
+              },
+              child: const Text('Open new year'),
+            ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+}
+
 class ExamService {
   static const defaultSubjects = [
     'English', 'Somali', 'Arabic', 'Islamic', 'Maths',
@@ -412,11 +737,11 @@ class ExamService {
   }
 
   final _db = FirebaseFirestore.instance;
-  CollectionReference<Map<String, dynamic>> get _files => _db.collection('files');
+  CollectionReference<Map<String, dynamic>> get _files => _db.yearCol('files');
 
   static const maxFileBytes = 700 * 1024; // Firestore doc limit is 1 MiB
 
-  CollectionReference<Map<String, dynamic>> get _col => _db.collection('exams');
+  CollectionReference<Map<String, dynamic>> get _col => _db.yearCol('exams');
 
   /// Live map of docId -> record. Missing docs mean "Pending".
   /// Only the records of the active exam (the base exam owns the records
@@ -3532,7 +3857,7 @@ class _UploadDialogState extends State<UploadDialog> {
     if (ok != true || !mounted) return;
     final r = widget.record;
     await _run(
-      () => widget.service.upload(
+          () => widget.service.upload(
         current: r,
         file: f,
         footer: _footer.text.trim(),
@@ -3664,156 +3989,156 @@ class _UploadDialogState extends State<UploadDialog> {
               LinearProgressIndicator(value: _progress),
             ],
             if (!_teacherOnly) ...[
-            const Divider(height: 24),
-            StreamBuilder<List<TeacherInfo>>(
-              stream: _teachers,
-              builder: (context, snap) {
-                final all = snap.data ?? const <TeacherInfo>[];
-                // Teachers of this subject + form first; if nobody is
-                // assigned yet, every teaching person of the Teachers tab.
-                final mine = [
-                  for (final t in all)
-                    if (t.isTeaching &&
-                        (t.assignments[r.subject]?.contains(r.form) ?? false))
-                      t
-                ];
-                final list = mine.isNotEmpty
-                    ? mine
-                    : [for (final t in all) if (t.isTeaching) t];
-                String? sel = list.any((t) => t.id == _teacherId)
-                    ? _teacherId
-                    : null;
-                // old record saved with a typed name: match it by name
-                if (sel == null &&
-                    _teacherId.isEmpty &&
-                    _teacher.text.trim().isNotEmpty) {
-                  final m = list.where((t) =>
-                  t.name.trim().toLowerCase() ==
-                      _teacher.text.trim().toLowerCase());
-                  if (m.isNotEmpty) {
-                    sel = m.first.id;
-                    _teacherId = m.first.id;
+              const Divider(height: 24),
+              StreamBuilder<List<TeacherInfo>>(
+                stream: _teachers,
+                builder: (context, snap) {
+                  final all = snap.data ?? const <TeacherInfo>[];
+                  // Teachers of this subject + form first; if nobody is
+                  // assigned yet, every teaching person of the Teachers tab.
+                  final mine = [
+                    for (final t in all)
+                      if (t.isTeaching &&
+                          (t.assignments[r.subject]?.contains(r.form) ?? false))
+                        t
+                  ];
+                  final list = mine.isNotEmpty
+                      ? mine
+                      : [for (final t in all) if (t.isTeaching) t];
+                  String? sel = list.any((t) => t.id == _teacherId)
+                      ? _teacherId
+                      : null;
+                  // old record saved with a typed name: match it by name
+                  if (sel == null &&
+                      _teacherId.isEmpty &&
+                      _teacher.text.trim().isNotEmpty) {
+                    final m = list.where((t) =>
+                    t.name.trim().toLowerCase() ==
+                        _teacher.text.trim().toLowerCase());
+                    if (m.isNotEmpty) {
+                      sel = m.first.id;
+                      _teacherId = m.first.id;
+                    }
                   }
-                }
-                final legacy = sel == null && _teacher.text.trim().isNotEmpty;
-                return DropdownButtonFormField<String>(
-                  // ignore: deprecated_member_use
-                  value: sel,
-                  isExpanded: true,
-                  items: [
-                    for (final t in list)
-                      DropdownMenuItem(
-                          value: t.id,
-                          child: Text(t.name, overflow: TextOverflow.ellipsis)),
-                  ],
-                  onChanged: _busy
-                      ? null
-                      : (id) {
-                    final t = list.firstWhere((x) => x.id == id);
-                    setState(() {
-                      _teacherId = t.id;
-                      _teacher.text = t.name;
-                      _footer.text = _buildFooter(t.name);
-                    });
-                  },
-                  decoration: InputDecoration(
-                    labelText: 'Teacher (from the Teachers tab)',
-                    prefixIcon: const Icon(Icons.person),
-                    border: const OutlineInputBorder(),
-                    helperMaxLines: 2,
-                    helperText: !snap.hasData
-                        ? 'Loading teachers...'
-                        : list.isEmpty
-                        ? 'No teacher yet. Add them in Teachers first.'
-                        : legacy
-                        ? '"${_teacher.text}" is not in the Teachers tab. Please pick the teacher.'
-                        : mine.isNotEmpty
-                        ? 'Teachers of ${r.subject} · ${r.form}'
-                        : 'Nobody is assigned to ${r.subject} · ${r.form} yet: showing all teachers',
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _footer,
-              readOnly: true,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'Footer (auto-generated)',
-                helperText: 'Built from subject, form and teacher name',
-                filled: true,
-                border: OutlineInputBorder(),
+                  final legacy = sel == null && _teacher.text.trim().isNotEmpty;
+                  return DropdownButtonFormField<String>(
+                    // ignore: deprecated_member_use
+                    value: sel,
+                    isExpanded: true,
+                    items: [
+                      for (final t in list)
+                        DropdownMenuItem(
+                            value: t.id,
+                            child: Text(t.name, overflow: TextOverflow.ellipsis)),
+                    ],
+                    onChanged: _busy
+                        ? null
+                        : (id) {
+                      final t = list.firstWhere((x) => x.id == id);
+                      setState(() {
+                        _teacherId = t.id;
+                        _teacher.text = t.name;
+                        _footer.text = _buildFooter(t.name);
+                      });
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Teacher (from the Teachers tab)',
+                      prefixIcon: const Icon(Icons.person),
+                      border: const OutlineInputBorder(),
+                      helperMaxLines: 2,
+                      helperText: !snap.hasData
+                          ? 'Loading teachers...'
+                          : list.isEmpty
+                          ? 'No teacher yet. Add them in Teachers first.'
+                          : legacy
+                          ? '"${_teacher.text}" is not in the Teachers tab. Please pick the teacher.'
+                          : mine.isNotEmpty
+                          ? 'Teachers of ${r.subject} · ${r.form}'
+                          : 'Nobody is assigned to ${r.subject} · ${r.form} yet: showing all teachers',
+                    ),
+                  );
+                },
               ),
-            ),
-            const SizedBox(height: 12),
-            Row(children: [
-              Expanded(
-                child: TextField(
-                  controller: _marks,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Marks',
-                    hintText: _heading?.marks,
-                    border: const OutlineInputBorder(),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _footer,
+                readOnly: true,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Footer (auto-generated)',
+                  helperText: 'Built from subject, form and teacher name',
+                  filled: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: _marks,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'Marks',
+                      hintText: _heading?.marks,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    controller: _time,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'Allowed time',
+                      hintText: _heading?.defaultTimeFor(r.subject),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+              ]),
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Leave Marks / Allowed time empty to use the general values.',
+                    style: TextStyle(fontSize: 11, color: Colors.black54),
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _time,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Allowed time',
-                    hintText: _heading?.defaultTimeFor(r.subject),
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _addHeading,
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(() => _addHeading = v ?? true),
+                title: const Text('Add exam heading table on the first page'),
               ),
-            ]),
-            const Padding(
-              padding: EdgeInsets.only(top: 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Leave Marks / Allowed time empty to use the general values.',
-                  style: TextStyle(fontSize: 11, color: Colors.black54),
-                ),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _autoFormat,
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(() => _autoFormat = v ?? true),
+                title: const Text('Titles and questions bold, options (a, b, c, d) regular'),
               ),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _addHeading,
-              onChanged: _busy
-                  ? null
-                  : (v) => setState(() => _addHeading = v ?? true),
-              title: const Text('Add exam heading table on the first page'),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _autoFormat,
-              onChanged: _busy
-                  ? null
-                  : (v) => setState(() => _autoFormat = v ?? true),
-              title: const Text('Titles and questions bold, options (a, b, c, d) regular'),
-            ),
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _numberQuestions,
-              onChanged: (_busy || !_autoFormat)
-                  ? null
-                  : (v) => setState(() => _numberQuestions = v ?? true),
-              title: const Text('Number the questions 1. 2. 3. in each part'),
-            ),
-            if (_addHeading && preview != null) _headingPreview(preview),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _numberQuestions,
+                onChanged: (_busy || !_autoFormat)
+                    ? null
+                    : (v) => setState(() => _numberQuestions = v ?? true),
+                title: const Text('Number the questions 1. 2. 3. in each part'),
+              ),
+              if (_addHeading && preview != null) _headingPreview(preview),
             ],
           ]),
         ),
@@ -3824,33 +4149,33 @@ class _UploadDialogState extends State<UploadDialog> {
           child: const Text('Cancel'),
         ),
         if (!_teacherOnly) ...[
-        if (r.received)
+          if (r.received)
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => _run(() => widget.service.markPending(r),
+                  'Marked as pending'),
+              child: const Text('Mark pending'),
+            ),
           TextButton(
             onPressed: _busy
                 ? null
-                : () => _run(() => widget.service.markPending(r),
-                'Marked as pending'),
-            child: const Text('Mark pending'),
+                : () => _run(
+                  () => widget.service.saveDetails(
+                  r.subject, r.form, _footer.text.trim(),
+                  _teacher.text.trim(),
+                  teacherId: _teacherId,
+                  marks: _marks.text.trim(),
+                  allowedTime: _time.text.trim()),
+              'Saved',
+            ),
+            child: const Text('Save details'),
           ),
-        TextButton(
-          onPressed: _busy
-              ? null
-              : () => _run(
-                () => widget.service.saveDetails(
-                r.subject, r.form, _footer.text.trim(),
-                _teacher.text.trim(),
-                teacherId: _teacherId,
-                marks: _marks.text.trim(),
-                allowedTime: _time.text.trim()),
-            'Saved',
+          OutlinedButton.icon(
+            onPressed: _busy ? null : _preview,
+            icon: const Icon(Icons.visibility),
+            label: const Text('Preview'),
           ),
-          child: const Text('Save details'),
-        ),
-        OutlinedButton.icon(
-          onPressed: _busy ? null : _preview,
-          icon: const Icon(Icons.visibility),
-          label: const Text('Preview'),
-        ),
         ],
       ],
     );
@@ -5540,7 +5865,7 @@ class ExamLayoutService {
   static final _db = FirebaseFirestore.instance;
 
   static DocumentReference<Map<String, dynamic>> _ref(String exam) =>
-      _db.collection('examLayouts').doc(SchoolService.subjectKey(exam));
+      _db.yearCol('examLayouts').doc(SchoolService.subjectKey(exam));
 
   /// Runs [f]; if it fails, the error says which step failed.
   static Future<T> _step<T>(String what, Future<T> Function() f) async {
@@ -5579,7 +5904,7 @@ class ExamLayoutService {
         for (final e in (jsonDecode('${m['students']}') as Map).entries)
           '${e.key}': '${e.value}'
       };
-      final stu = await _db.collection('students').get();
+      final stu = await _db.yearCol('students').get();
       String norm(String n) {
         final w = n
             .toLowerCase()
@@ -5611,9 +5936,9 @@ class ExamLayoutService {
   /// "deletedStudents" (a backup) and then deleted.
   static Future<int> removeDuplicateStudents({required bool remove}) async {
     final secs = await _step('reading collection "sections"',
-        () => _db.collection('sections').get());
+            () => _db.yearCol('sections').get());
     final stu = await _step('reading collection "students"',
-        () => _db.collection('students').get());
+            () => _db.yearCol('students').get());
     final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
     String norm(String n) {
       final w = n
@@ -5656,7 +5981,7 @@ class ExamLayoutService {
     for (var i = 0; i < extra.length; i += 200) {
       final b = _db.batch();
       for (final x in extra.skip(i).take(200)) {
-        b.set(_db.collection('deletedStudents').doc(x.id), {
+        b.set(_db.yearCol('deletedStudents').doc(x.id), {
           ...x.data(),
           'deletedReason': 'duplicate',
           'deletedAt': FieldValue.serverTimestamp(),
@@ -5676,9 +6001,9 @@ class ExamLayoutService {
   /// layout of [exam].
   static Future<void> save(String exam) async {
     final secs = await _step('reading collection "sections"',
-        () => _db.collection('sections').get());
+            () => _db.yearCol('sections').get());
     final stu = await _step('reading collection "students"',
-        () => _db.collection('students').get());
+            () => _db.yearCol('students').get());
     await _step('writing collection "examLayouts"', () => _ref(exam).set({
       'exam': exam,
       'sections': jsonEncode([
@@ -5705,10 +6030,10 @@ class ExamLayoutService {
   /// not inherit the sections of the exam that was just left (those stay
   /// saved in that exam's own layout). Returns how many students moved.
   static Future<int> resetToUndivided() async {
-    final secsCol = _db.collection('sections');
+    final secsCol = _db.yearCol('sections');
     final secs = await _step('reading collection "sections"', () => secsCol.get());
     final stu = await _step('reading collection "students"',
-        () => _db.collection('students').get());
+            () => _db.yearCol('students').get());
     final infos = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
     final byId = {for (final i in infos) i.id: i};
 
@@ -5811,11 +6136,11 @@ class ExamLayoutService {
         '${e.key}': '${e.value}'
     };
     final tIds = {for (final t in tSecs) '${t['id']}'};
-    final secsCol = _db.collection('sections');
+    final secsCol = _db.yearCol('sections');
     final curSecs =
-        await _step('reading collection "sections"', () => secsCol.get());
+    await _step('reading collection "sections"', () => secsCol.get());
     final curStu = await _step('reading collection "students"',
-        () => _db.collection('students').get());
+            () => _db.yearCol('students').get());
     final curInfo = {for (final x in curSecs.docs) x.id: SectionInfo.fromDoc(x)};
 
     // 1) the section documents of that exam (same ids as when saved)
@@ -5916,6 +6241,11 @@ class ExamLayoutService {
 /// that exam. The first time, the admin says which exam the papers saved so
 /// far belong to.
 Future<void> switchActiveExam(BuildContext context, String exam) async {
+  if (!isSystemAdmin) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Only the administrator can switch the exam.')));
+    return;
+  }
   final s = appSettings.value;
   if (exam == s.currentExam && s.activeExam == exam) return;
   final messenger = ScaffoldMessenger.of(context);
@@ -5952,14 +6282,14 @@ Future<void> switchActiveExam(BuildContext context, String exam) async {
                 Text(
                     hasLayout
                         ? 'The sections of "$leaving" are saved and the '
-                            'sections of "$exam" (classes, divided sections and '
-                            'the section of every student) are brought back.'
+                        'sections of "$exam" (classes, divided sections and '
+                        'the section of every student) are brought back.'
                         : '"$exam" has no sections of its own yet, so it starts '
-                            'with ZERO divided sections: every class is whole '
-                            'again and you can divide the classes for "$exam". '
-                            'The sections of "$leaving" stay saved and come back '
-                            'when you switch to it. Each exam keeps its own '
-                            'sections.',
+                        'with ZERO divided sections: every class is whole '
+                        'again and you can divide the classes for "$exam". '
+                        'The sections of "$leaving" stay saved and come back '
+                        'when you switch to it. Each exam keeps its own '
+                        'sections.',
                     style: const TextStyle(fontSize: 12.5)),
               ],
               const SizedBox(height: 14),
@@ -6125,6 +6455,7 @@ class _FormReleasePicker extends StatelessWidget {
 /// Lets the administrator choose which forms see [exam] (results and
 /// attendance) on their student accounts, without switching the active exam.
 Future<void> editReleasedForms(BuildContext context, String exam) async {
+  if (!isSystemAdmin) return; // only the administrator
   final messenger = ScaffoldMessenger.of(context);
   final closed = <String>{...appSettings.value.closedFormsOf(exam)};
   final ok = await showDialog<bool>(
@@ -6175,10 +6506,10 @@ Future<void> editReleasedForms(BuildContext context, String exam) async {
 Future<String> _studentFormOf(String studentId) async {
   try {
     final db = FirebaseFirestore.instance;
-    final st = await db.collection('students').doc(studentId).get();
+    final st = await db.yearCol('students').doc(studentId).get();
     final sid = '${st.data()?['sectionId'] ?? ''}';
     if (sid.isEmpty) return '';
-    final sec = await db.collection('sections').doc(sid).get();
+    final sec = await db.yearCol('sections').doc(sid).get();
     return sec.exists ? SectionInfo.fromDoc(sec).form : '';
   } catch (_) {
     return '';
@@ -6197,7 +6528,7 @@ class _ExamSwitchBar extends StatelessWidget {
     return ValueListenableBuilder<TeacherScope>(
       valueListenable: teacherScope,
       builder: (context, sc, _) {
-        final canSwitch = !sc.scoped && !sc.isStudent;
+        final canSwitch = sc.isAdmin;
         return Container(
           width: double.infinity,
           color: Colors.white,
@@ -6903,9 +7234,9 @@ class AssignmentService {
   final ExamService exams = ExamService();
 
   CollectionReference<Map<String, dynamic>> get _meta =>
-      _db.collection('assignments');
+      _db.yearCol('assignments');
   CollectionReference<Map<String, dynamic>> get _files =>
-      _db.collection('assignmentFiles');
+      _db.yearCol('assignmentFiles');
 
   // A Firestore document holds about 1 MiB, so a bigger file is stored in
   // parts: part 0 in assignmentFiles/{id} (with the details) and the others
@@ -7118,10 +7449,10 @@ class AssignmentService {
     if (stamped.length > maxBytes) {
       throw Exception(isPdf
           ? 'File is too large ($kb KB). The limit is '
-              '${maxBytes ~/ (1024 * 1024)} MB. Please compress the PDF.'
+          '${maxBytes ~/ (1024 * 1024)} MB. Please compress the PDF.'
           : 'File is too large ($kb KB after adding the letterhead). The limit is '
-              '${maxBytes ~/ (1024 * 1024)} MB. Please make its pictures smaller '
-              'or use a smaller letterhead image.');
+          '${maxBytes ~/ (1024 * 1024)} MB. Please make its pictures smaller '
+          'or use a smaller letterhead image.');
     }
 
     onStatus?.call('Saving $kb KB...');
@@ -8175,7 +8506,7 @@ Future<void> logStudentEvents(List<Map<String, dynamic>> events) async {
     for (var i = 0; i < events.length; i += 400) {
       final batch = db.batch();
       for (final e in events.skip(i).take(400)) {
-        batch.set(db.collection('studentLog').doc(), {
+        batch.set(db.yearCol('studentLog').doc(), {
           'studentId': '',
           'studentName': '',
           'from': '',
@@ -8194,7 +8525,7 @@ Future<void> logStudentEvents(List<Map<String, dynamic>> events) async {
 /// section id -> readable class label (3C, 3C - Section B ...).
 Future<Map<String, String>> _sectionLabels() async {
   try {
-    final snap = await FirebaseFirestore.instance.collection('sections').get();
+    final snap = await FirebaseFirestore.instance.yearCol('sections').get();
     return {
       for (final d in snap.docs) d.id: SectionInfo.fromDoc(d).fullName
     };
@@ -8267,7 +8598,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
         final u = (await db.collection('users').doc(uid).get()).data();
         final sid = '${u?['studentId'] ?? ''}';
         if (sid.isNotEmpty) {
-          final st = (await db.collection('students').doc(sid).get()).data();
+          final st = (await db.yearCol('students').doc(sid).get()).data();
           label = _secLabels?['${st?['sectionId'] ?? ''}'] ?? '';
         }
       } catch (_) {}
@@ -8387,7 +8718,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       // one range on one field: needs no composite index
       stream: FirebaseFirestore.instance
-          .collection('studentLog')
+          .yearCol('studentLog')
           .where('time',
           isGreaterThanOrEqualTo: Timestamp.fromDate(_range.start))
           .where('time', isLessThan: Timestamp.fromDate(end))
@@ -9044,7 +9375,13 @@ class TeacherScope {
   /// A Finance account: limited to these classes (empty = every class).
   final bool isFinance;
   final List<String> financeSectionIds;
+
+  /// The administrator: the ONLY person who may change things for the whole
+  /// system (school year, active exam, released forms). Everybody else can
+  /// only switch what they see on their own profile.
+  final bool isAdmin;
   const TeacherScope({
+    this.isAdmin = false,
     this.restricted = false,
     this.allSections = false,
     this.subjects = const [],
@@ -9198,7 +9535,7 @@ class _ScopeGateState extends State<_ScopeGate> {
         } else {
           _stuDone = false;
           _stuSub = FirebaseFirestore.instance
-              .collection('students')
+              .yearCol('students')
               .doc(sid)
               .snapshots()
               .listen((d) {
@@ -9240,7 +9577,10 @@ class _ScopeGateState extends State<_ScopeGate> {
           assignments: asg,
           formClasses: parseFormClasses(_teacher));
     } else {
-      teacherScope.value = TeacherScope.open;
+      // admin, or an old account without a profile (treated as admin, like
+      // UserProfile.fromDoc does); Student affairs is NOT an admin
+      teacherScope.value =
+          TeacherScope(isAdmin: _user == null || role == 'admin');
     }
     if (mounted) setState(() {});
   }
@@ -9398,9 +9738,9 @@ class _LinkStudentBodyState extends State<_LinkStudentBody> {
   final _db = FirebaseFirestore.instance;
   final _q = TextEditingController();
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _stu =
-  _db.collection('students').snapshots();
+  _db.yearCol('students').snapshots();
   late final Stream<List<SectionInfo>> _sec = _db
-      .collection('sections')
+      .yearCol('sections')
       .snapshots()
       .map((s) => s.docs.map(SectionInfo.fromDoc).toList());
   bool _busy = false;
@@ -9436,7 +9776,7 @@ class _LinkStudentBodyState extends State<_LinkStudentBody> {
     try {
       // Check first (a student can belong to one account only), then write
       // both documents together.
-      final ref = _db.collection('students').doc(studentId);
+      final ref = _db.yearCol('students').doc(studentId);
       final snap = await ref.get();
       if (!snap.exists) throw Exception('This student no longer exists.');
       final owner = snap.data()?['accountUid'];
@@ -9948,6 +10288,83 @@ class _HomeScreenState extends State<HomeScreen> {
 // ---------------------------------------------------------------------------
 // Sidebar (also used as the phone drawer)
 // ---------------------------------------------------------------------------
+/// "2026-2027  Switch" under the school name in the sidebar.
+class _YearSwitchButton extends StatefulWidget {
+  const _YearSwitchButton();
+  @override
+  State<_YearSwitchButton> createState() => _YearSwitchButtonState();
+}
+
+class _YearSwitchButtonState extends State<_YearSwitchButton> {
+  bool _admin = false;
+  StreamSubscription<UserProfile>? _meSub;
+
+  @override
+  void initState() {
+    super.initState();
+    if (baseYear.value.isEmpty) loadYears();
+    _meSub = UserProfile.watchMine().listen((p) {
+      if (mounted) setState(() => _admin = p.fullAccess);
+    }, onError: (_) {});
+  }
+
+  @override
+  void dispose() {
+    _meSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ValueListenableBuilder<String>(
+      valueListenable: baseYear,
+      builder: (_, __, ___) => ValueListenableBuilder<String>(
+        valueListenable: activeYear,
+        builder: (_, __, ___) {
+          final y = shownYear;
+          return Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              children: [
+                if (y.isNotEmpty)
+                  Text(y,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: activeYear.value.isEmpty
+                              ? cs.onSurfaceVariant
+                              : cs.error,
+                          fontWeight: activeYear.value.isEmpty
+                              ? FontWeight.w500
+                              : FontWeight.w800)),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => showYearDialog(context, admin: _admin),
+                  child: Padding(
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.autorenew, size: 15, color: cs.primary),
+                      const SizedBox(width: 3),
+                      Text('Switch',
+                          style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: cs.primary)),
+                    ]),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _HomeSidebar extends StatelessWidget {
   final List<_HomeItem> items;
   final String? selected;
@@ -10049,15 +10466,22 @@ class _HomeSidebar extends StatelessWidget {
                   if (!collapsed) ...[
                     const SizedBox(width: 10),
                     Expanded(
-                      child: ValueListenableBuilder<String>(
-                        valueListenable: appName,
-                        builder: (_, name, __) => Text(name,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontSize: 15.5,
-                                height: 1.2,
-                                fontWeight: FontWeight.w800)),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ValueListenableBuilder<String>(
+                            valueListenable: appName,
+                            builder: (_, name, __) => Text(name,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 15.5,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w800)),
+                          ),
+                          if (!teacherScope.value.isStudent)
+                            const _YearSwitchButton(),
+                        ],
                       ),
                     ),
                   ],
@@ -10598,7 +11022,7 @@ class _DisciplineScreenState extends State<DisciplineScreen> {
     });
     // every section of the school (the page is school-wide, so a teacher's
     // form restriction is not applied here)
-    _secSub = _db.collection('sections').snapshots().listen((s) {
+    _secSub = _db.yearCol('sections').snapshots().listen((s) {
       final l = s.docs.map(SectionInfo.fromDoc).toList()
         ..sort((a, b) =>
             a.label.toLowerCase().compareTo(b.label.toLowerCase()));
@@ -10617,7 +11041,7 @@ class _DisciplineScreenState extends State<DisciplineScreen> {
   /// The date range is filtered by Firestore; class and severity are filtered
   /// on the device (no composite indexes needed).
   Stream<List<DisciplineRecord>> _buildStream() {
-    Query<Map<String, dynamic>> q = _db.collection('discipline');
+    Query<Map<String, dynamic>> q = _db.yearCol('discipline');
     final r = _range;
     if (r != null) {
       q = q
@@ -10683,7 +11107,7 @@ class _DisciplineScreenState extends State<DisciplineScreen> {
     if (data == null) return;
     final who = me.name.trim().isNotEmpty ? me.name.trim() : me.email;
     try {
-      final col = _db.collection('discipline');
+      final col = _db.yearCol('discipline');
       if (rec == null) {
         await col.add({
           ...data,
@@ -10729,7 +11153,7 @@ class _DisciplineScreenState extends State<DisciplineScreen> {
     );
     if (ok != true) return;
     try {
-      await _db.collection('discipline').doc(r.id).delete();
+      await _db.yearCol('discipline').doc(r.id).delete();
       _snack('Incident deleted.');
     } catch (e) {
       _snack('Could not delete: $e');
@@ -11058,7 +11482,7 @@ class _IncidentDialogState extends State<_IncidentDialog> {
     setState(() => _loading = true);
     try {
       final snap =
-      await FirebaseFirestore.instance.collection('students').get();
+      await FirebaseFirestore.instance.yearCol('students').get();
       final l = [
         for (final d in snap.docs)
           (
@@ -13148,7 +13572,7 @@ class SchoolListsService {
 
   static Future<bool> _hasExams(String field, String value) async {
     final q = await _db
-        .collection('exams')
+        .yearCol('exams')
         .where(field, isEqualTo: value)
         .limit(1)
         .get();
@@ -13287,7 +13711,7 @@ class SchoolListsService {
   }
 
   static Future<int> _sectionCount(String form) async =>
-      (await _db.collection('sections').where('form', isEqualTo: form).get())
+      (await _db.yearCol('sections').where('form', isEqualTo: form).get())
           .docs
           .length;
 
@@ -13310,7 +13734,7 @@ class SchoolListsService {
       'updatedBy': FirebaseAuth.instance.currentUser?.uid,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-    final secs = await _db.collection('sections').where('form', isEqualTo: old).get();
+    final secs = await _db.yearCol('sections').where('form', isEqualTo: old).get();
     var batch = _db.batch();
     var n = 0;
     for (final d in secs.docs) {
@@ -14099,7 +14523,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _appNameCard() => _card('App name', Icons.badge_outlined, [
     const Text(
         'The name shown on the sign-in page, the home page and the exam '
-        'table. Everyone sees the new name.',
+            'table. Everyone sees the new name.',
         style: _hint),
     const SizedBox(height: 12),
     TextField(
@@ -15308,7 +15732,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _busy = true);
     try {
       final db = FirebaseFirestore.instance;
-      final q = await db.collection('exams').where('exam', isEqualTo: exam).get();
+      final q = await db.yearCol('exams').where('exam', isEqualTo: exam).get();
       if (q.docs.any((d) => d.data()['hasFile'] == true)) {
         throw Exception('"$exam" already has uploaded papers of its own. '
             'Remove them first (set them back to Pending), then try again.');
@@ -16239,14 +16663,14 @@ class StudentAccounts {
     final db = FirebaseFirestore.instance;
     final res = StudentAccountsResult();
     final List<DocumentSnapshot<Map<String, dynamic>>> docs = ids == null
-        ? (await db.collection('students').get()).docs
+        ? (await db.yearCol('students').get()).docs
         : [
-      for (final id in ids) await db.collection('students').doc(id).get()
+      for (final id in ids) await db.yearCol('students').doc(id).get()
     ];
     final secForm = <String, String>{};
     final secInfo = <String, SectionInfo>{};
     try {
-      for (final d in (await db.collection('sections').get()).docs) {
+      for (final d in (await db.yearCol('sections').get()).docs) {
         secForm[d.id] = '${d.data()['form'] ?? ''}';
         secInfo[d.id] = SectionInfo.fromDoc(d);
       }
@@ -16458,7 +16882,7 @@ class StudentAccounts {
         if (sid.isNotEmpty && sid != id) return 'taken'; // another student
       }
       final batch = db.batch();
-      batch.update(db.collection('students').doc(id), {
+      batch.update(db.yearCol('students').doc(id), {
         'accountUid': user.uid,
         // the phone that is the login is always the first phone
         'phone': phone,
@@ -16498,9 +16922,9 @@ List<_DrTable> _loginIssueTables(StudentAccountsResult r) {
   final tables = <_DrTable>[];
   if (r.noPhoneRows.isNotEmpty) {
     final l = [...r.noPhoneRows]..sort((a, b) {
-        final c = by(a[1], b[1]);
-        return c != 0 ? c : by(a[0], b[0]);
-      });
+      final c = by(a[1], b[1]);
+      return c != 0 ? c : by(a[0], b[0]);
+    });
     tables.add(_DrTable(
       title: 'Without phone number',
       headers: const ['No.', 'Student name', 'Class'],
@@ -16618,13 +17042,13 @@ Future<void> runAccountCreation(BuildContext context,
             ],
             if (r != null && r.noPhoneList.isNotEmpty) ...[
               ('Students without a phone number (${r.noPhoneList.length}):',
-                  true),
+              true),
               for (final n in r.noPhoneList) ('\u2022 $n', false),
             ],
             if (r != null && r.duplicates.isNotEmpty) ...[
               ('Duplicate students - same name saved more than once '
                   '(${r.duplicates.length}):',
-                  true),
+              true),
               for (final n in r.duplicates) ('\u2022 $n', false),
             ],
           ];
@@ -16674,11 +17098,11 @@ String _loginReportDate() =>
 class SchoolService {
   final _db = FirebaseFirestore.instance;
   CollectionReference<Map<String, dynamic>> get _sections =>
-      _db.collection('sections');
+      _db.yearCol('sections');
   CollectionReference<Map<String, dynamic>> get _students =>
-      _db.collection('students');
+      _db.yearCol('students');
   CollectionReference<Map<String, dynamic>> get _attendance =>
-      _db.collection('attendance');
+      _db.yearCol('attendance');
 
   String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
@@ -18690,6 +19114,7 @@ class _SectionsScreenState extends State<SectionsScreen> {
               // choose which exam's sections to work with (the sections
               // switch with the exam)
               PopupMenuButton<String>(
+                enabled: isSystemAdmin, // only the administrator switches
                 tooltip: 'Choose the exam whose sections you want',
                 padding: EdgeInsets.zero,
                 shape: RoundedRectangleBorder(
@@ -20332,18 +20757,18 @@ class _StudentsScreenState extends State<StudentsScreen> {
         final withAcc = list.where((e) => hasAcc[e.key] == true).length;
         final without = list.length - withAcc;
         Widget chip(String label, int n, Color c) => Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                  color: c.withOpacity(0.10),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: c.withOpacity(0.4))),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Text('$n',
-                    style: TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.w800, color: c)),
-                Text(label, style: const TextStyle(fontSize: 12)),
-              ]),
-            );
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+              color: c.withOpacity(0.10),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.withOpacity(0.4))),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('$n',
+                style: TextStyle(
+                    fontSize: 20, fontWeight: FontWeight.w800, color: c)),
+            Text(label, style: const TextStyle(fontSize: 12)),
+          ]),
+        );
         // rows of the table (all classes) or the students without account
         final rows = <Widget>[];
         if (sel == 'All') {
@@ -20486,7 +20911,7 @@ class _StudentsScreenState extends State<StudentsScreen> {
     setState(() => _busy = true);
     try {
       final db = FirebaseFirestore.instance;
-      final col = db.collection('students');
+      final col = db.yearCol('students');
       for (var i = 0; i < pairs.length; i += 200) {
         final batch = db.batch();
         for (final p in pairs.skip(i).take(200)) {
@@ -20801,16 +21226,18 @@ class _StudentsScreenState extends State<StudentsScreen> {
       Map<String, SectionInfo> secById, String scope) {
     final list = [
       for (final s in students)
-        if (s.phoneText.isEmpty && secById.containsKey(s.sectionId)) s
+        if ((s.phoneText.isEmpty || s.emisId.trim().isEmpty) &&
+            secById.containsKey(s.sectionId))
+          s
     ]..sort((a, b) {
-        final c = secById[a.sectionId]!
-            .label
-            .toLowerCase()
-            .compareTo(secById[b.sectionId]!.label.toLowerCase());
-        return c != 0
-            ? c
-            : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
+      final c = secById[a.sectionId]!
+          .label
+          .toLowerCase()
+          .compareTo(secById[b.sectionId]!.label.toLowerCase());
+      return c != 0
+          ? c
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
     if (list.isEmpty) return const SizedBox.shrink();
     List<_DrTable> tables() {
       final groups = <String, List<StudentInfo>>{};
@@ -20824,35 +21251,45 @@ class _StudentsScreenState extends State<StudentsScreen> {
         for (final e in groups.entries)
           _DrTable(
             title: 'Class ${e.key}',
-            headers: const ['No.', 'Student name', 'Class', 'Phone number'],
+            headers: const [
+              'No.',
+              'Student name',
+              'Class',
+              'Phone number',
+              'EMIS ID'
+            ],
             rows: [
               for (var i = 0; i < e.value.length; i++)
                 [
                   '${i + 1}',
                   e.value[i].name,
                   secById[e.value[i].sectionId]!.fullName,
-                  '',
+                  e.value[i].phoneText, // empty = write the number in
+                  e.value[i].emisId.trim(), // empty = write the ID in
                 ]
             ],
-            weights: const [1, 6, 3, 4],
+            weights: const [1, 6, 3, 4, 4],
             left: const {1},
-            text: const {1, 2, 3},
+            text: const {1, 2, 3, 4},
             notes: [
-              '${e.value.length} student${e.value.length == 1 ? '' : 's'} '
-                  'without a phone number'
+              '${e.value.length} student${e.value.length == 1 ? '' : 's'}: '
+                  '${e.value.where((x) => x.phoneText.isEmpty).length} without '
+                  'a phone number, '
+                  '${e.value.where((x) => x.emisId.trim().isEmpty).length} '
+                  'without an EMIS ID'
             ],
           ),
       ];
     }
 
     final period =
-        'Students without a phone number   |   $scope   |   ${list.length} in total'
+        'Students without a phone number or EMIS ID   |   $scope   |   ${list.length} in total'
         '   |   Date: ${DateFormat('d MMM yyyy').format(DateTime.now())}';
-    const title = 'STUDENTS WITHOUT PHONE NUMBER';
+    const title = 'STUDENTS WITHOUT PHONE NUMBER OR EMIS ID';
     return _ReportMenuButton(
       label: 'Download / print',
       fileName: () => _safeFile(
-          'Students-without-phone-${scope.replaceAll(' ', '-')}'),
+          'Students-without-phone-or-EMIS-${scope.replaceAll(' ', '-')}'),
       build: () async =>
           DailyAttendanceReport.pdf(tables(), period, title: title),
       buildXlsx: () async =>
@@ -20883,6 +21320,7 @@ class _StudentsScreenState extends State<StudentsScreen> {
       classCount[k] = (classCount[k] ?? 0) + 1;
     }
     final noPhone = visible.where((x) => x.phoneText.isEmpty).length;
+    final noEmis = visible.where((x) => x.emisId.trim().isEmpty).length;
     final forms = [
       for (final f in ExamService.forms)
         if (secs.any((s) => s.form == f)) f,
@@ -20931,7 +21369,9 @@ class _StudentsScreenState extends State<StudentsScreen> {
                 stat(Icons.people_alt_outlined, '${visible.length} Students'),
                 if (noPhone > 0)
                   stat(Icons.phone_disabled_outlined, '$noPhone without phone'),
-                if (noPhone > 0)
+                if (noEmis > 0)
+                  stat(Icons.badge_outlined, '$noEmis without EMIS ID'),
+                if (noPhone > 0 || noEmis > 0)
                   _noPhoneReport(visible, secById, 'All classes'),
               ]),
             ),
@@ -21128,13 +21568,17 @@ class _StudentsScreenState extends State<StudentsScreen> {
                           ? '${visible.length} student'
                           '${visible.length == 1 ? '' : 's'}'
                           '${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}'
+                          '${shown.where((x) => x.emisId.trim().isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.emisId.trim().isEmpty).length} without EMIS ID'}'
                           : '${shown.length} of ${visible.length} students'
-                          '${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}',
+                          '${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}'
+                          '${shown.where((x) => x.emisId.trim().isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.emisId.trim().isEmpty).length} without EMIS ID'}',
                       style:
                       const TextStyle(fontSize: 12, color: Colors.black54)),
                 ),
               ),
-            if (listMode && shown.any((x) => x.phoneText.isEmpty))
+            if (listMode &&
+                shown.any((x) =>
+                x.phoneText.isEmpty || x.emisId.trim().isEmpty))
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                 child: Align(
@@ -21395,7 +21839,7 @@ class _StudentProfileCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: FirebaseFirestore.instance
-          .collection('students')
+          .yearCol('students')
           .doc(studentId)
           .snapshots(),
       builder: (context, snap) {
@@ -21410,7 +21854,7 @@ class _StudentProfileCard extends StatelessWidget {
         final phone = '${m['phone'] ?? ''}';
         return FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
           future: FirebaseFirestore.instance
-              .collection('sections')
+              .yearCol('sections')
               .doc('${m['sectionId']}')
               .get(),
           builder: (context, sec) {
@@ -21475,7 +21919,7 @@ class _StudentResultsBodyState extends State<_StudentResultsBody> {
 
   Future<Map<String, ResultMarks>> _load() async {
     _form = await _studentFormOf(widget.studentId);
-    final col = FirebaseFirestore.instance.collection('results');
+    final col = FirebaseFirestore.instance.yearCol('results');
 // also the marks entered on this student's twin record (class <-> section)
     final twin = (await ResultService().twinMap())[widget.studentId];
     QuerySnapshot<Map<String, dynamic>> q;
@@ -22579,7 +23023,7 @@ class _AttEntry {
 /// field paths cannot share one whereIn). If both copies were marked for
 /// the same date and subject, it is counted once (the opened record wins).
 Future<List<_AttEntry>> _loadAttendanceOf(String id) async {
-  final col = FirebaseFirestore.instance.collection('attendance');
+  final col = FirebaseFirestore.instance.yearCol('attendance');
   String? twin;
   try {
     twin = (await ResultService().twinMap())[id];
@@ -22628,7 +23072,7 @@ Future<List<_AttEntry>> _loadAttendanceOf(String id) async {
 class _StudentDetailScreenState extends State<StudentDetailScreen> {
   late final Stream<DocumentSnapshot<Map<String, dynamic>>> _docStream =
   FirebaseFirestore.instance
-      .collection('students')
+      .yearCol('students')
       .doc(widget.student.id)
       .snapshots();
   late Future<List<_AttEntry>> _attFuture = _loadAttendance();
@@ -22649,6 +23093,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
   void initState() {
     super.initState();
     CheatService.start();
+    startYearSync();
     _meSub = UserProfile.watchMine().listen((p) {
       if (mounted) {
         setState(() {
@@ -22673,7 +23118,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final db = FirebaseFirestore.instance;
     try {
       final base = widget.section;
-      final secs = await db.collection('sections').get();
+      final secs = await db.yearCol('sections').get();
       final all = [for (final d in secs.docs) SectionInfo.fromDoc(d)];
       final divided = all.any((x) =>
       x.isSub && x.form == base.form && x.classKey == base.classKey);
@@ -22692,7 +23137,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
       int? size;
       try {
         final q = await db
-            .collection('students')
+            .yearCol('students')
             .where('sectionId', isEqualTo: (real ?? base).id)
             .get();
         size = q.docs.length;
@@ -22706,7 +23151,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
   /// The marks of every exam this student has (also the marks entered on the
   /// twin record: class <-> section).
   Future<Map<String, ResultMarks>> _loadResults() async {
-    final col = FirebaseFirestore.instance.collection('results');
+    final col = FirebaseFirestore.instance.yearCol('results');
     final id = widget.student.id;
     final twin = (await ResultService().twinMap())[id];
     _twin = twin;
@@ -22932,47 +23377,54 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
             ]),
             borderRadius: BorderRadius.circular(18),
           ),
-          child: Row(children: [
-            CircleAvatar(
-              radius: 28,
-              backgroundColor: Colors.white,
-              child: Text(
-                  name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
-                  style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w800,
-                      color: cs.primary)),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 19,
-                          fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 6),
-                  FutureBuilder<_RealSection>(
-                    future: _secFuture,
-                    builder: (context, s) {
-                      final real = s.data?.sec;
-                      return Wrap(spacing: 6, runSpacing: 4, children: [
-                        chip(sec.fullName),
-                        if (real != null && real.id != sec.id)
-                          chip('Section ${real.subName}'),
-                        chip(sec.form),
-                        if (no.isNotEmpty) chip('ID $no'),
-                      ]);
-                    },
-                  ),
-                ],
+          child: Theme(
+            data: Theme.of(context).copyWith(
+              textSelectionTheme: const TextSelectionThemeData(
+                selectionColor: Color(0xB3FFC107),
               ),
             ),
-          ]),
+            child: Row(children: [
+              CircleAvatar(
+                radius: 28,
+                backgroundColor: Colors.white,
+                child: Text(
+                    name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+                    style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                        color: cs.primary)),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 6),
+                    FutureBuilder<_RealSection>(
+                      future: _secFuture,
+                      builder: (context, s) {
+                        final real = s.data?.sec;
+                        return Wrap(spacing: 6, runSpacing: 4, children: [
+                          chip(sec.fullName),
+                          if (real != null && real.id != sec.id)
+                            chip('Section ${real.subName}'),
+                          chip(sec.form),
+                          if (no.isNotEmpty) chip('ID $no'),
+                        ]);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ]),
+          ),
         );
       },
     );
@@ -23025,7 +23477,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
           .toList();
       return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
         stream: FirebaseFirestore.instance
-            .collection('discipline')
+            .yearCol('discipline')
             .where('studentId', whereIn: ids)
             .snapshots(),
         builder: (context, snap) {
@@ -24158,7 +24610,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
   Stream<DocumentSnapshot<Map<String, dynamic>>> _twinDocs() async* {
     final t = await _twinId;
     if (t == null) return;
-    yield* FirebaseFirestore.instance.collection('students').doc(t).snapshots();
+    yield* FirebaseFirestore.instance.yearCol('students').doc(t).snapshots();
   }
 
   late final Stream<DocumentSnapshot<Map<String, dynamic>>> _twinDocStream =
@@ -24243,7 +24695,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final messenger = ScaffoldMessenger.of(context);
     final value = text.isEmpty ? FieldValue.delete() : text;
     try {
-      final col = FirebaseFirestore.instance.collection('students');
+      final col = FirebaseFirestore.instance.yearCol('students');
       await col.doc(widget.student.id).update({'attendanceNote': value});
       final t = await _twinId;
       if (t != null) {
@@ -24313,7 +24765,8 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
   }
 
-  /// Overview: name, phone number(s) and Student ID.
+  /// Overview: every detail of the student that the page shows: name, gender,
+  /// Student ID, phone number(s), primary school, EMIS ID, Certificate/Transfer.
   Future<void> _editStudent(Map<String, dynamic> m) async {
     final oldPhones = <String>[
       if (m['phones'] is List)
@@ -24330,6 +24783,12 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final noC = TextEditingController(text: oldNo);
     final oldGender = '${m['gender'] ?? ''}'.trim();
     var gender = oldGender; // '' = not set
+    final oldSchool = '${m['primarySchool'] ?? ''}'.trim();
+    final oldEmis = '${m['emisId'] ?? ''}'.trim();
+    final oldCert = '${m['certificate'] ?? ''}'.trim();
+    final schoolC = TextEditingController(text: oldSchool);
+    final emisC = TextEditingController(text: oldEmis);
+    var cert = oldCert; // '' = not set
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -24386,6 +24845,41 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
                       ),
                   ]),
                 ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: schoolC,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Primary school',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: emisC,
+                  decoration: const InputDecoration(
+                    labelText: 'EMIS ID',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Certificate / Transfer',
+                      style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+                ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(spacing: 8, children: [
+                    for (final c in const ['Certificate', 'Transfer'])
+                      ChoiceChip(
+                        label: Text(c),
+                        selected: cert == c,
+                        onSelected: (on) => setD(() => cert = on ? c : ''),
+                      ),
+                  ]),
+                ),
               ]),
             ),
           ),
@@ -24403,9 +24897,13 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final name = nameC.text.trim();
     final phoneText = phoneC.text.trim();
     final no = noC.text.trim();
+    final school = schoolC.text.trim();
+    final emis = emisC.text.trim();
     nameC.dispose();
     phoneC.dispose();
     noC.dispose();
+    schoolC.dispose();
+    emisC.dispose();
     if (ok != true || !mounted) return;
     if (name.isEmpty) {
       _snack('The name cannot be empty.');
@@ -24421,11 +24919,14 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     if (name == oldName &&
         no == oldNo &&
         '$phones' == '$oldPhones' &&
-        gender == oldGender) {
+        gender == oldGender &&
+        school == oldSchool &&
+        emis == oldEmis &&
+        cert == oldCert) {
       return;
     }
     try {
-      final col = FirebaseFirestore.instance.collection('students');
+      final col = FirebaseFirestore.instance.yearCol('students');
       final twin = (await ResultService().twinMap())[widget.student.id];
       if (no.isNotEmpty && no != oldNo) {
         final dup = await col.where('studentNo', isEqualTo: no).limit(5).get();
@@ -24441,6 +24942,9 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
         'username': newFirst,
         'studentNo': no,
         'gender': gender,
+        'primarySchool': school,
+        'emisId': emis,
+        'certificate': cert,
         if (no != oldNo) 'studentNoAuto': false,
         'updatedBy': FirebaseAuth.instance.currentUser?.uid,
         'updatedAt': FieldValue.serverTimestamp(),
@@ -24527,7 +25031,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     );
     if (r == null || !mounted) return;
     try {
-      final col = FirebaseFirestore.instance.collection('attendance');
+      final col = FirebaseFirestore.instance.yearCol('attendance');
       final noteChanged = r.note != current;
       for (var i = 0; i < list.length; i++) {
         final e = list[i];
@@ -24557,7 +25061,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     if (r == null || !mounted) return;
     try {
       final id = SchoolService()._attId(widget.student.sectionId, r.date, r.subject);
-      await FirebaseFirestore.instance.collection('attendance').doc(id).set({
+      await FirebaseFirestore.instance.yearCol('attendance').doc(id).set({
         'sectionId': widget.student.sectionId,
         'date': r.date,
         'subject': r.subject.trim(),
@@ -24588,7 +25092,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final text = r.trim();
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final col = FirebaseFirestore.instance.collection('attendance');
+      final col = FirebaseFirestore.instance.yearCol('attendance');
       for (final e in list) {
         if (e.docId.isEmpty) continue;
         await col.doc(e.docId).update({
@@ -25530,7 +26034,7 @@ class DailyAttendanceReport {
     // leave periods: a student on leave counts as "Leave" on those days
     final leaves = <Map<String, String>>[];
     try {
-      final lq = await FirebaseFirestore.instance.collection('studentLeaves').get();
+      final lq = await FirebaseFirestore.instance.yearCol('studentLeaves').get();
       for (final d in lq.docs) {
         final m = d.data();
         leaves.add({
@@ -25545,7 +26049,7 @@ class DailyAttendanceReport {
         l['from']!.compareTo(date) <= 0 &&
         l['to']!.compareTo(date) >= 0);
     final snap = await FirebaseFirestore.instance
-        .collection('dailyAttendance')
+        .yearCol('dailyAttendance')
         .where('date', isGreaterThanOrEqualTo: key.format(from))
         .where('date', isLessThanOrEqualTo: key.format(to))
         .get();
@@ -25621,7 +26125,7 @@ class DailyAttendanceReport {
       final nmNames = <String, String>{};
       try {
         final nd = await FirebaseFirestore.instance
-            .collection('classNumbers')
+            .yearCol('classNumbers')
             .doc(cls.id)
             .get();
         final raw = nd.data()?['nums'];
@@ -25755,7 +26259,7 @@ class DailyAttendanceReport {
               final why = rs is Map ? attendanceReasonText(rs[s['id']]) : '';
               absentOn.putIfAbsent('${r['date']}', () => []).add(
                   '${r['session'] == 'pm' ? 'B' : 'A'}'
-                  '${why.isEmpty ? '' : ' - $why'}');
+                      '${why.isEmpty ? '' : ' - $why'}');
             } else {
               pr++;
             }
@@ -25842,7 +26346,7 @@ class DailyAttendanceReport {
     final leaves = <Map<String, String>>[];
     try {
       final lq =
-      await FirebaseFirestore.instance.collection('studentLeaves').get();
+      await FirebaseFirestore.instance.yearCol('studentLeaves').get();
       for (final d in lq.docs) {
         final m = d.data();
         leaves.add({
@@ -25857,7 +26361,7 @@ class DailyAttendanceReport {
         l['from']!.compareTo(date) <= 0 &&
         l['to']!.compareTo(date) >= 0);
     final snap = await FirebaseFirestore.instance
-        .collection('dailyAttendance')
+        .yearCol('dailyAttendance')
         .where('date', isGreaterThanOrEqualTo: key.format(from))
         .where('date', isLessThanOrEqualTo: key.format(to))
         .get();
@@ -26141,7 +26645,7 @@ class DailyAttendanceReport {
   // ---------------- PDF (and Print) ----------------
   static Future<Uint8List> pdf(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-      bool singleSheet = false}) async {
+        bool singleSheet = false}) async {
     final doc = pw.Document();
     final lb = schoolLogo.value.bytes;
     final logo = lb == null ? null : pw.MemoryImage(lb);
@@ -26182,52 +26686,52 @@ class DailyAttendanceReport {
         ]);
     // Title band, table and notes of ONE table.
     List<pw.Widget> tableBody(_DrTable tb) => [
-          pw.Container(
-            width: double.infinity,
-            color: navy,
-            padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-            child: pw.Text(_t(tb.title),
-                style: pw.TextStyle(
-                    color: PdfColors.white,
-                    fontSize: 12,
-                    fontWeight: pw.FontWeight.bold)),
-          ),
-          pw.SizedBox(height: 6),
-          pw.Table(
-            border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
-            columnWidths: {
-              for (var i = 0; i < tb.weights.length; i++)
-                i: pw.FlexColumnWidth(tb.weights[i]),
-            },
-            children: [
-              pw.TableRow(children: [
-                for (var c = 0; c < tb.headers.length; c++)
-                  cell(tb.headers[c], tb.left.contains(c), head: true),
-              ]),
-              for (var r = 0; r < tb.rows.length; r++)
-                pw.TableRow(children: [
-                  for (var c = 0; c < tb.rows[r].length; c++)
-                    cell(tb.rows[r][c], tb.left.contains(c),
-                        zebra: r.isOdd,
-                        color: tb.rows[r][c] == 'Absent'
-                            ? PdfColors.red800
-                            : (tb.rows[r][c] == 'Present'
-                            ? PdfColors.green800
-                            : (tb.rows[r][c] == 'Leave'
-                            ? PdfColors.blue800
-                            : null))),
-                ]),
-            ],
-          ),
-          pw.SizedBox(height: 8),
-          for (final n in tb.notes)
-            pw.Padding(
-              padding: const pw.EdgeInsets.only(top: 2),
-              child: pw.Text(_t(n),
-                  style: pw.TextStyle(
-                      fontSize: 10, fontWeight: pw.FontWeight.bold)),
-            ),
-        ];
+      pw.Container(
+        width: double.infinity,
+        color: navy,
+        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        child: pw.Text(_t(tb.title),
+            style: pw.TextStyle(
+                color: PdfColors.white,
+                fontSize: 12,
+                fontWeight: pw.FontWeight.bold)),
+      ),
+      pw.SizedBox(height: 6),
+      pw.Table(
+        border: pw.TableBorder.all(color: PdfColors.grey600, width: 0.5),
+        columnWidths: {
+          for (var i = 0; i < tb.weights.length; i++)
+            i: pw.FlexColumnWidth(tb.weights[i]),
+        },
+        children: [
+          pw.TableRow(children: [
+            for (var c = 0; c < tb.headers.length; c++)
+              cell(tb.headers[c], tb.left.contains(c), head: true),
+          ]),
+          for (var r = 0; r < tb.rows.length; r++)
+            pw.TableRow(children: [
+              for (var c = 0; c < tb.rows[r].length; c++)
+                cell(tb.rows[r][c], tb.left.contains(c),
+                    zebra: r.isOdd,
+                    color: tb.rows[r][c] == 'Absent'
+                        ? PdfColors.red800
+                        : (tb.rows[r][c] == 'Present'
+                        ? PdfColors.green800
+                        : (tb.rows[r][c] == 'Leave'
+                        ? PdfColors.blue800
+                        : null))),
+            ]),
+        ],
+      ),
+      pw.SizedBox(height: 8),
+      for (final n in tb.notes)
+        pw.Padding(
+          padding: const pw.EdgeInsets.only(top: 2),
+          child: pw.Text(_t(n),
+              style: pw.TextStyle(
+                  fontSize: 10, fontWeight: pw.FontWeight.bold)),
+        ),
+    ];
     if (singleSheet) {
       // ONE continuous document: heading once, then every table one after
       // the other (a new page starts only when the page is really full).
@@ -26262,7 +26766,7 @@ class DailyAttendanceReport {
   // ---------------- Excel ----------------
   static Uint8List xlsx(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-      bool singleSheet = false}) {
+        bool singleSheet = false}) {
     const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     String col(int i) {
       var n = i + 1;
@@ -26304,8 +26808,8 @@ class DailyAttendanceReport {
     final groups = singleSheet && tables.isNotEmpty
         ? <List<_DrTable>>[tables]
         : <List<_DrTable>>[
-            for (final t in tables) [t]
-          ];
+      for (final t in tables) [t]
+    ];
     for (final group in groups) {
       final cols = group.map((t) => t.headers.length).reduce((a, b) => a > b ? a : b);
       final rows = StringBuffer();
@@ -26465,7 +26969,7 @@ class DailyAttendanceReport {
   // ---------------- Word ----------------
   static Uint8List docx(List<_DrTable> tables, String period,
       {String title = 'DAILY ATTENDANCE REPORT',
-      bool singleSheet = false}) {
+        bool singleSheet = false}) {
     String x(String t) => ExamService._xml(_t(t));
     const ns =
         'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
@@ -26633,9 +27137,9 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
   final _db = FirebaseFirestore.instance;
   late final Stream<UserProfile> _me = UserProfile.watchMine();
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _secs =
-  _db.collection('sections').snapshots();
+  _db.yearCol('sections').snapshots();
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _stus =
-  _db.collection('students').snapshots();
+  _db.yearCol('students').snapshots();
 
   String? _classId;
 
@@ -26649,7 +27153,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
   @override
   void initState() {
     super.initState();
-    _leaveSub = _db.collection('studentLeaves').snapshots().listen((q) {
+    _leaveSub = _db.yearCol('studentLeaves').snapshots().listen((q) {
       if (!mounted) return;
       setState(() {
         _leaves = [
@@ -26753,7 +27257,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
                             onPressed: () async {
                               try {
                                 await _db
-                                    .collection('studentLeaves')
+                                    .yearCol('studentLeaves')
                                     .doc(l['id'])
                                     .delete();
                                 _leaves.removeWhere((x) => x['id'] == l['id']);
@@ -26809,7 +27313,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
               label: const Text('Give leave'),
               onPressed: () async {
                 try {
-                  final ref = await _db.collection('studentLeaves').add({
+                  final ref = await _db.yearCol('studentLeaves').add({
                     'studentId': stu['id'],
                     'studentName': stu['name'],
                     'sectionId': _classId,
@@ -26866,7 +27370,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     if (_numSig[cid] == sig || _numBusy.contains(cid)) return;
     _numBusy.add(cid);
     try {
-      final ref = _db.collection('classNumbers').doc(cid);
+      final ref = _db.yearCol('classNumbers').doc(cid);
       final saved = <String, int>{};
       final savedNames = <String, String>{};
       try {
@@ -26972,7 +27476,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       List<Map<String, String>> students) async {
     final names = _rollNames(nums, students);
     try {
-      await _db.collection('classNumbers').doc(cid).set({
+      await _db.yearCol('classNumbers').doc(cid).set({
         'nums': nums,
         'names': names,
         'updatedAt': FieldValue.serverTimestamp()
@@ -27042,7 +27546,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
       _loadedKey = key;
     });
     try {
-      final d = await _db.collection('dailyAttendance').doc(key).get();
+      final d = await _db.yearCol('dailyAttendance').doc(key).get();
       if (!mounted || _loadedKey != key) return;
       final m = d.data()?['marks'];
       final rs = d.data()?['reasons'];
@@ -27158,7 +27662,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     if (id == null) return;
     setState(() => _saving = true);
     try {
-      await _db.collection('dailyAttendance').doc(_docId).set({
+      await _db.yearCol('dailyAttendance').doc(_docId).set({
         'sectionId': id,
         'date': _dateKey,
         'session': _session,
@@ -27355,7 +27859,7 @@ class _DailyAttendanceBodyState extends State<DailyAttendanceBody> {
     );
     if (res == null || !mounted) return;
     setState(
-        () => _rClasses = res.length == classes.length ? <String>{} : res);
+            () => _rClasses = res.length == classes.length ? <String>{} : res);
   }
 
   /// Entry | Report (only the administrator has the Report).
@@ -29471,7 +29975,7 @@ class FinanceScreen extends StatefulWidget {
 class _FinanceScreenState extends State<FinanceScreen> {
   final _service = SchoolService();
   late final Stream<List<SectionInfo>> _secStream = _service.watchSections();
-  final _col = FirebaseFirestore.instance.collection('payments');
+  final _col = FirebaseFirestore.instance.yearCol('payments');
   /// The class picked in the list. [_allId] = every class (the default).
   static const _allId = '__all__';
   String? _sectionId = _allId;
@@ -30258,7 +30762,7 @@ class _FinanceReportScreenState extends State<FinanceReportScreen> {
     ];
     final students = await svc.watchAllStudents().first;
     final snap = await FirebaseFirestore.instance
-        .collection('payments')
+        .yearCol('payments')
         .where('month', isEqualTo: _key)
         .get();
     var twins = <String, String>{};
@@ -33454,7 +33958,7 @@ class CheatEntry {
 // (reopened by a person; this also overrides the deadline). A document
 // without a form (older version) applies to every form.
 class SubjectLockService {
-  static final _col = FirebaseFirestore.instance.collection('subjectStatus');
+  static final _col = FirebaseFirestore.instance.yearCol('subjectStatus');
 
   /// exam -> 'subject|form' -> 'complete' | 'open'   (empty form = all forms)
   static final ValueNotifier<Map<String, Map<String, String>>> byExam =
@@ -33559,7 +34063,7 @@ class SubjectLockService {
 }
 
 class CheatService {
-  static final _col = FirebaseFirestore.instance.collection('cheating');
+  static final _col = FirebaseFirestore.instance.yearCol('cheating');
 
   /// exam -> studentId -> entry
   static final ValueNotifier<Map<String, Map<String, CheatEntry>>> byExam =
@@ -33686,7 +34190,7 @@ class ResultMarks {
 
 class ResultService {
   final _db = FirebaseFirestore.instance;
-  CollectionReference<Map<String, dynamic>> get _col => _db.collection('results');
+  CollectionReference<Map<String, dynamic>> get _col => _db.yearCol('results');
   String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
   static String _id(String studentId, String exam) =>
@@ -33694,7 +34198,7 @@ class ResultService {
 
   /// Every student of the school.
   Stream<List<StudentInfo>> watchAllStudents() =>
-      _db.collection('students').snapshots().map((s) {
+      _db.yearCol('students').snapshots().map((s) {
         final sc = teacherScope.value;
         final l = [
           for (final d in s.docs)
@@ -33740,6 +34244,11 @@ class ResultService {
   static Map<String, String> _twinCache = const {};
   static Map<String, String> _stuSection = {};
   static DateTime? _twinAt;
+  static void resetYearCaches() {
+    _twinCache = const {};
+    _stuSection = {};
+    _twinAt = null;
+  }
 
   Future<Map<String, String>> twinMap() async {
     final at = _twinAt;
@@ -33747,9 +34256,9 @@ class ResultService {
       return _twinCache;
     }
     try {
-      final secs = await _db.collection('sections').get();
+      final secs = await _db.yearCol('sections').get();
       final secOf = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
-      final stu = await _db.collection('students').get();
+      final stu = await _db.yearCol('students').get();
 // same words in any order, ignoring case and punctuation
       String norm(String n) {
         final w = n
@@ -33954,7 +34463,7 @@ class ResultService {
       ]..sort();
       if (keys.isEmpty) return;
       sub = FirebaseFirestore.instance
-          .collection('attendance')
+          .yearCol('attendance')
           .where('date', isGreaterThanOrEqualTo: keys.first)
           .where('date', isLessThanOrEqualTo: keys.last)
           .snapshots()
@@ -34714,7 +35223,7 @@ class _ReminderInboxState extends State<_ReminderInbox> {
     if (uid == null) return const SizedBox.shrink();
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       stream: FirebaseFirestore.instance
-          .collection('notifications')
+          .yearCol('notifications')
           .where('uid', isEqualTo: uid)
           .where('read', isEqualTo: false)
           .snapshots(),
@@ -34970,7 +35479,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       final me = FirebaseAuth.instance.currentUser?.uid;
       final batch = FirebaseFirestore.instance.batch();
       for (final x in items) {
-        batch.set(FirebaseFirestore.instance.collection('notifications').doc(), {
+        batch.set(FirebaseFirestore.instance.yearCol('notifications').doc(), {
           'uid': x.uid,
           'title': x.title,
           'body': x.body,
@@ -37225,7 +37734,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
               onTap: () => setState(() => _emptyOpen = !_emptyOpen),
               child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFDECEA),
                   borderRadius: BorderRadius.circular(20),
@@ -37264,26 +37773,26 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                   borderRadius: BorderRadius.circular(16),
                   onTap: () => _showEmptyStudents(sub),
                   child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: (emptyBySubject[sub] ?? 0) > 0
-                        ? const Color(0xFFFDECEA)
-                        : const Color(0xFFE8F5E9),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                        width: _emptyBy == sub ? 3 : 1,
-                        color: (emptyBySubject[sub] ?? 0) > 0
-                            ? const Color(0xFFC62828)
-                            : const Color(0xFF2E7D32)),
-                  ),
-                  child: Text('$sub ${emptyBySubject[sub] ?? 0}',
-                      style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: (emptyBySubject[sub] ?? 0) > 0
+                          ? const Color(0xFFFDECEA)
+                          : const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                          width: _emptyBy == sub ? 3 : 1,
                           color: (emptyBySubject[sub] ?? 0) > 0
                               ? const Color(0xFFC62828)
-                              : const Color(0xFF2E7D32))),
+                              : const Color(0xFF2E7D32)),
+                    ),
+                    child: Text('$sub ${emptyBySubject[sub] ?? 0}',
+                        style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: (emptyBySubject[sub] ?? 0) > 0
+                                ? const Color(0xFFC62828)
+                                : const Color(0xFF2E7D32))),
                   ),
                 ),
               InkWell(
@@ -37291,7 +37800,7 @@ class _ResultBulkScreenState extends State<ResultBulkScreen> {
                 onTap: () => _showEmptyStudents('*'),
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                   decoration: BoxDecoration(
                     color: const Color(0xFFC62828),
                     borderRadius: BorderRadius.circular(16),
@@ -38732,7 +39241,7 @@ class _LoginScreenState extends State<LoginScreen> {
     try {
       final db = FirebaseFirestore.instance;
       final q = await db
-          .collection('students')
+          .yearCol('students')
           .where('phone', isEqualTo: digits)
           .get();
       final free = [
@@ -38751,7 +39260,7 @@ class _LoginScreenState extends State<LoginScreen> {
       var form = '';
       try {
         final sec =
-        await db.collection('sections').doc('${st.data()['sectionId']}').get();
+        await db.yearCol('sections').doc('${st.data()['sectionId']}').get();
         form = '${sec.data()?['form'] ?? ''}';
       } catch (_) {}
       final batch = db.batch();
@@ -39168,19 +39677,43 @@ class ExamManagerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<String>(
-      valueListenable: appName,
-      builder: (_, name, __) => _buildApp(name),
+      valueListenable: activeYear,
+      builder: (_, year, __) => ValueListenableBuilder<String>(
+        valueListenable: appName,
+        builder: (_, name, __) => _buildApp(name, year),
+      ),
     );
   }
 
-  Widget _buildApp(String name) {
+  Widget _buildApp(String name, String year) {
     return MaterialApp(
+      // A new key on the whole app throws away every screen (and its cached
+      // streams) so everything reloads from the year that was picked.
+      key: ValueKey('year-$year'),
       title: name,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
         colorSchemeSeed: const Color(0xFF3498DB),
         scaffoldBackgroundColor: const Color(0xFFF2F2F2),
+        // Clearly visible highlight for selected text.
+        textSelectionTheme: const TextSelectionThemeData(
+          selectionColor: Color(0x802196F3),
+          selectionHandleColor: Color(0xFF1976D2),
+          cursorColor: Color(0xFF1976D2),
+        ),
+      ),
+      // Lets people highlight and copy text everywhere in the system.
+      // An Overlay sits above the Navigator so the copy / select-all menu has
+      // somewhere to appear (SelectionArea above the Navigator has none).
+      builder: (context, child) => Overlay(
+        initialEntries: [
+          OverlayEntry(
+            builder: (_) => SelectionArea(
+              child: child ?? const SizedBox.shrink(),
+            ),
+          ),
+        ],
       ),
       home: StreamBuilder<User?>(
         stream: FirebaseAuth.instance.authStateChanges(),
@@ -39291,7 +39824,7 @@ class _PermissionsCardState extends State<_PermissionsCard> {
         try {
 // free the student record so it can be linked again
           await db
-              .collection('students')
+              .yearCol('students')
               .doc(u.studentId)
               .update({'accountUid': FieldValue.delete()});
         } catch (_) {}
@@ -39857,7 +40390,7 @@ class _FinanceClassesPicker extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: FirebaseFirestore.instance.collection('sections').snapshots(),
+        stream: FirebaseFirestore.instance.yearCol('sections').snapshots(),
         builder: (context, snap) {
           if (snap.hasError) {
             return Text('Could not load the classes: ${snap.error}',
@@ -40048,7 +40581,7 @@ Future<bool> notifyTeacherUser({
 }) async {
   final uid = await userUidOfTeacher(teacherId);
   if (uid == null) return false;
-  await FirebaseFirestore.instance.collection('notifications').add({
+  await FirebaseFirestore.instance.yearCol('notifications').add({
     'uid': uid,
     'teacherId': teacherId,
     'title': title,
@@ -40397,7 +40930,7 @@ Future<void> editTeacherDialog(BuildContext context,
 // form -> the classes (A, B ...) that exist in it, read from the sections
   final classKeys = <String, List<String>>{};
   try {
-    final qs = await FirebaseFirestore.instance.collection('sections').get();
+    final qs = await FirebaseFirestore.instance.yearCol('sections').get();
     final tmp = <String, Set<String>>{};
     for (final d in qs.docs) {
       final sec = SectionInfo.fromDoc(d);
@@ -40947,22 +41480,22 @@ class _TeachersScreenState extends State<TeachersScreen> {
       }
     }
     final roleBadge = Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 9, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: rs.color.withAlpha(26),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Row(mainAxisSize: MainAxisSize.min, children: [
-                              Icon(rs.icon, size: 14, color: rs.color),
-                              const SizedBox(width: 4),
-                              Text(t.role,
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: rs.color)),
-                            ]),
-                          );
+      padding: const EdgeInsets.symmetric(
+          horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: rs.color.withAlpha(26),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(rs.icon, size: 14, color: rs.color),
+        const SizedBox(width: 4),
+        Text(t.role,
+            style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: rs.color)),
+      ]),
+    );
     return SizedBox(
       width: width,
       child: Card(
@@ -41316,9 +41849,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     with AutomaticKeepAliveClientMixin {
   String? _term; // null = the current term
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _schemes =
-      FirebaseFirestore.instance.collection('schemesOfWork').snapshots();
+  FirebaseFirestore.instance.yearCol('schemesOfWork').snapshots();
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _plans =
-      FirebaseFirestore.instance.collection('lessonPlans').snapshots();
+  FirebaseFirestore.instance.yearCol('lessonPlans').snapshots();
 
   @override
   bool get wantKeepAlive => true;
@@ -41338,27 +41871,27 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
         const SizedBox(height: 4),
         const Text(
             'Administrators only. For every form and subject: how far the '
-            'scheme of work has gone this term and how many of those weeks '
-            'have a saved lesson plan.',
+                'scheme of work has gone this term and how many of those weeks '
+                'have a saved lesson plan.',
             style: TextStyle(fontSize: 12.5, color: Colors.black54)),
         const SizedBox(height: 12),
         StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _schemes,
           builder: (context, sSnap) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: _plans,
-            builder: (context, pSnap) {
-              final err = sSnap.error ?? pSnap.error;
-              if (err != null) return Text('Could not load the progress: $err');
-              if (!sSnap.hasData || !pSnap.hasData) {
-                return const Padding(
-                  padding: EdgeInsets.all(32),
-                  child: Center(child: CircularProgressIndicator()),
-                );
-              }
-              return _body(sSnap.data!, pSnap.data!);
-            },
-          ),
+                stream: _plans,
+                builder: (context, pSnap) {
+                  final err = sSnap.error ?? pSnap.error;
+                  if (err != null) return Text('Could not load the progress: $err');
+                  if (!sSnap.hasData || !pSnap.hasData) {
+                    return const Padding(
+                      padding: EdgeInsets.all(32),
+                      child: Center(child: CircularProgressIndicator()),
+                    );
+                  }
+                  return _body(sSnap.data!, pSnap.data!);
+                },
+              ),
         ),
       ],
     );
@@ -41471,9 +42004,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     ].toSet().toList();
 
     List<_SowProgress> at(String f, String sub) => [
-          for (final x in list)
-            if (x.form == f && x.subject == sub) x
-        ];
+      for (final x in list)
+        if (x.form == f && x.subject == sub) x
+    ];
 
     final missing = [
       for (final f in forms)
@@ -41484,51 +42017,51 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
     final planCount = list.fold<int>(0, (a, x) => a + x.plans);
 
     Widget summary(String title, String value, IconData icon, Color c) => Card(
-          margin: EdgeInsets.zero,
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(icon, color: c, size: 28),
-              const SizedBox(width: 10),
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(title,
-                    style:
-                        const TextStyle(fontSize: 12, color: Colors.black54)),
-                Text(value,
-                    style: const TextStyle(
-                        fontSize: 15, fontWeight: FontWeight.w700)),
-              ]),
-            ]),
-          ),
-        );
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, color: c, size: 28),
+          const SizedBox(width: 10),
+          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title,
+                style:
+                const TextStyle(fontSize: 12, color: Colors.black54)),
+            Text(value,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w700)),
+          ]),
+        ]),
+      ),
+    );
 
     Widget cell(Widget child, {Color? bg, double w = 128}) => Container(
-          width: w,
-          height: 66,
-          alignment: Alignment.center,
-          color: bg,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: child,
-        );
+      width: w,
+      height: 66,
+      alignment: Alignment.center,
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: child,
+    );
 
     Widget head(String t, {double w = 128}) => Container(
-          width: w,
-          height: 40,
-          alignment: Alignment.center,
-          color: Theme.of(context).colorScheme.primaryContainer,
-          child: Text(t,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-              textAlign: TextAlign.center),
-        );
+      width: w,
+      height: 40,
+      alignment: Alignment.center,
+      color: Theme.of(context).colorScheme.primaryContainer,
+      child: Text(t,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+          textAlign: TextAlign.center),
+    );
 
     Widget bar(double? v, Color c) => ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-              value: v ?? 0,
-              minHeight: 6,
-              color: c,
-              backgroundColor: c.withOpacity(.15)),
-        );
+      borderRadius: BorderRadius.circular(4),
+      child: LinearProgressIndicator(
+          value: v ?? 0,
+          minHeight: 6,
+          color: c,
+          backgroundColor: c.withOpacity(.15)),
+    );
 
     Widget matrixCell(String f, String sub) {
       final l = at(f, sub);
@@ -41572,7 +42105,7 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
           child: Center(
               child: Text(
                   'No scheme of work has been saved yet.\n'
-                  'Teachers save them in the Scheme of work tab.',
+                      'Teachers save them in the Scheme of work tab.',
                   textAlign: TextAlign.center)),
         )
       else ...[
@@ -41621,8 +42154,8 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
         const SizedBox(height: 6),
         const Text(
             'Week a/b = weeks of the scheme that have started / all weeks. '
-            'LP x/y = started weeks that have at least one saved lesson plan '
-            'for that form and subject. Green 80%+, orange 50%+, red below.',
+                'LP x/y = started weeks that have at least one saved lesson plan '
+                'for that form and subject. Green 80%+, orange 50%+, red below.',
             style: TextStyle(fontSize: 12, color: Colors.black54)),
         const SizedBox(height: 18),
         const Text('By teacher (furthest behind first)',
@@ -41679,9 +42212,9 @@ class _AcademicPerformanceTabState extends State<AcademicPerformanceTab>
                     const SizedBox(height: 6),
                     Text(
                         'Topics filled: ${x.filled}/${x.total}  ·  '
-                        'Lesson plans saved: ${x.plans}  ·  '
-                        'Last lesson plan: ${x.lastPlan.isEmpty ? 'none' : x.lastPlan}'
-                        '${x.current.isEmpty ? '' : '\nThis week: ${x.current}'}',
+                            'Lesson plans saved: ${x.plans}  ·  '
+                            'Last lesson plan: ${x.lastPlan.isEmpty ? 'none' : x.lastPlan}'
+                            '${x.current.isEmpty ? '' : '\nThis week: ${x.current}'}',
                         style: const TextStyle(
                             fontSize: 12, color: Colors.black54)),
                   ]),
@@ -41828,7 +42361,7 @@ class _AcademicStore {
     final all = <Map<String, dynamic>>[];
     try {
       final q = await FirebaseFirestore.instance
-          .collection('schemesOfWork')
+          .yearCol('schemesOfWork')
           .where('form', isEqualTo: form)
           .where('subject', isEqualTo: subject)
           .get();
@@ -42198,7 +42731,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
     final messenger = ScaffoldMessenger.of(context);
     try {
       await FirebaseFirestore.instance
-          .collection('schemesOfWork')
+          .yearCol('schemesOfWork')
           .doc(id)
           .set({...data, 'updatedAt': FieldValue.serverTimestamp()});
       if (!quiet) {
@@ -42244,7 +42777,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
       Map<String, dynamic>? saved;
       try {
         final d = await FirebaseFirestore.instance
-            .collection('schemesOfWork')
+            .yearCol('schemesOfWork')
             .doc(id)
             .get();
         if (d.exists) saved = {...?d.data(), 'id': d.id};
@@ -42325,7 +42858,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
     final items = <Map<String, dynamic>>[];
     try {
       Query<Map<String, dynamic>> q =
-      FirebaseFirestore.instance.collection('schemesOfWork');
+      FirebaseFirestore.instance.yearCol('schemesOfWork');
       if (scoped) q = q.where('teacherId', isEqualTo: me);
       final snap = await q.get();
       for (final d in snap.docs) {
@@ -42395,7 +42928,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
                       if (yes != true) return;
                       try {
                         await FirebaseFirestore.instance
-                            .collection('schemesOfWork')
+                            .yearCol('schemesOfWork')
                             .doc('${m['id']}')
                             .delete();
                       } catch (_) {}
@@ -42496,7 +43029,7 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
 
   String get _period =>
       '$_genForm  |  $_genSubject  |  $_genTerm'
-      '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
+          '${_teacher.text.trim().isEmpty ? '' : '  |  Teacher: ${_teacher.text.trim()}'}';
 
   List<_DrTable> _tables() => [
     _DrTable(
@@ -42660,21 +43193,21 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             label: const Text('Save'),
           ),
           _ReportMenuButton(
-              allowScoped: true,
-              enabled: _rows.isNotEmpty,
-              label: 'Download / print',
-              fileName: () =>
-                  _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
-              build: () async => DailyAttendanceReport.pdf(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-              buildXlsx: () async => DailyAttendanceReport.xlsx(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-              buildDocx: () async => DailyAttendanceReport.docx(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-            ),
+            allowScoped: true,
+            enabled: _rows.isNotEmpty,
+            label: 'Download / print',
+            fileName: () =>
+                _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
+            build: () async => DailyAttendanceReport.pdf(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+            buildXlsx: () async => DailyAttendanceReport.xlsx(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+            buildDocx: () async => DailyAttendanceReport.docx(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+          ),
         ]),
         for (final r in _rows)
           Card(
@@ -42688,19 +43221,19 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
                     Expanded(
                       child: Wrap(spacing: 6, runSpacing: 4, children: [
                         if (_genBoth)
+                          Chip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(r.term,
+                                style: const TextStyle(
+                                    fontSize: 12, fontWeight: FontWeight.w700)),
+                          ),
                         Chip(
                           visualDensity: VisualDensity.compact,
-                          label: Text(r.term,
-                              style: const TextStyle(
-                                  fontSize: 12, fontWeight: FontWeight.w700)),
+                          avatar: const Icon(Icons.event, size: 14),
+                          label: Text(_range(r),
+                              style: const TextStyle(fontSize: 12)),
                         ),
-                      Chip(
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.event, size: 14),
-                        label: Text(_range(r),
-                            style: const TextStyle(fontSize: 12)),
-                      ),
-                    ]),
+                      ]),
                     ),
                     _moveButtons(r),
                   ]),
@@ -42950,7 +43483,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
     if (!_generated || id == null) return;
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await FirebaseFirestore.instance.collection('lessonPlans').doc(id).set({
+      await FirebaseFirestore.instance.yearCol('lessonPlans').doc(id).set({
         'form': _form,
         'subject': _subject,
         'classId': _cls!.id,
@@ -42978,7 +43511,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
     if (id == null) return;
     try {
       final d = await FirebaseFirestore.instance
-          .collection('lessonPlans')
+          .yearCol('lessonPlans')
           .doc(id)
           .get();
       if (!mounted || id != _planId || !d.exists) return;
@@ -43017,7 +43550,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
 
   Future<void> _loadSections() async {
     try {
-      final q = await FirebaseFirestore.instance.collection('sections').get();
+      final q = await FirebaseFirestore.instance.yearCol('sections').get();
       if (!mounted) return;
       setState(() => _allSecs = [for (final d in q.docs) SectionInfo.fromDoc(d)]);
     } catch (_) {}
@@ -43051,7 +43584,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             s.id
       ];
       final q = await FirebaseFirestore.instance
-          .collection('students')
+          .yearCol('students')
           .where('sectionId', whereIn: ids.take(30).toList())
           .get();
       final seen = <String>{};
@@ -43336,20 +43869,20 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             label: const Text('Save'),
           ),
           _ReportMenuButton(
-              allowScoped: true,
-              enabled: _generated,
-              label: 'Download / print',
-              fileName: () => _safeFile(
-                  'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
-              build: () async => LessonPlanReport.pdf(_details(), _planRows(),
-                  'Lesson plan - ${_topic.text.trim()}', _period),
-              buildXlsx: () async => DailyAttendanceReport.xlsx(
-                  _tables(), _period,
-                  title: 'LESSON PLAN'),
-              buildDocx: () async => DailyAttendanceReport.docx(
-                  _tables(), _period,
-                  title: 'LESSON PLAN'),
-            ),
+            allowScoped: true,
+            enabled: _generated,
+            label: 'Download / print',
+            fileName: () => _safeFile(
+                'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
+            build: () async => LessonPlanReport.pdf(_details(), _planRows(),
+                'Lesson plan - ${_topic.text.trim()}', _period),
+            buildXlsx: () async => DailyAttendanceReport.xlsx(
+                _tables(), _period,
+                title: 'LESSON PLAN'),
+            buildDocx: () async => DailyAttendanceReport.docx(
+                _tables(), _period,
+                title: 'LESSON PLAN'),
+          ),
         ]),
         if (_generated)
           for (final s in _sections)
