@@ -42424,7 +42424,9 @@ class _TeachersScreenState extends State<TeachersScreen> {
 
       final existing = await _service.watch().first;
       final toSave = <TeacherInfo>[];
-      var added = 0, updated = 0;
+      var added = 0, updated = 0, unchanged = 0;
+      final addedNames = <String>[];
+      final changeLines = <String>[]; // "Name: Field old → new"
       for (final r in rows.skip(1)) {
         final name = cell(r, iName);
         if (name.isEmpty) continue;
@@ -42450,31 +42452,91 @@ class _TeachersScreenState extends State<TeachersScreen> {
               phone: phone,
               email: email));
           added++;
+          addedNames.add(name);
         } else {
-          toSave.add(TeacherInfo(
-            id: old.id,
-            name: name,
-            role: role ?? old.role,
-            gender: gender.isNotEmpty ? gender : old.gender,
-            phone: phone.isNotEmpty ? phone : old.phone,
-            email: email.isNotEmpty ? email : old.email,
-            subjects: old.subjects,
-            forms: old.forms,
-            assignments: old.assignments,
-            formClasses: old.formClasses,
-            allSections: old.allSections,
-          ));
-          updated++;
+          // only the fields that really differ from the system are updated
+          final nName = name;
+          final nRole = role ?? old.role;
+          final nGender = gender.isNotEmpty ? gender : old.gender;
+          final nPhone = phone.isNotEmpty ? phone : old.phone;
+          final nEmail = email.isNotEmpty ? email : old.email.toLowerCase();
+          final diffs = <String>[];
+          String show(String v) => v.isEmpty ? '(empty)' : v;
+          void diff(String field, String a, String b) {
+            if (a != b) diffs.add('$field: ${show(a)} → ${show(b)}');
+          }
+
+          diff('Name', old.name.trim(), nName);
+          diff('Role', old.role, nRole);
+          diff('Gender', old.gender, nGender);
+          diff('Phone', old.phone.trim(), nPhone.trim());
+          diff('Email', old.email.trim().toLowerCase(), nEmail.trim());
+          if (diffs.isEmpty) {
+            unchanged++;
+          } else {
+            toSave.add(TeacherInfo(
+              id: old.id,
+              name: nName,
+              role: nRole,
+              gender: nGender,
+              phone: nPhone,
+              email: nEmail,
+              subjects: old.subjects,
+              forms: old.forms,
+              assignments: old.assignments,
+              formClasses: old.formClasses,
+              allSections: old.allSections,
+            ));
+            updated++;
+            changeLines.add('${old.name.trim()}\n   ${diffs.join('\n   ')}');
+          }
         }
       }
-      if (toSave.isEmpty) throw Exception('No names found in the file.');
+      if (toSave.isEmpty) {
+        _toast(unchanged > 0
+            ? 'Nothing new: all $unchanged people in the file are already '
+                'up to date.'
+            : 'No names found in the file.');
+        return;
+      }
       if (!mounted) return;
       final ok = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Upload staff file'),
-          content: Text('$added new and $updated existing people will be '
-              'saved. Subjects and forms of existing people are kept.'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('$added new · $updated updated · $unchanged unchanged'),
+                  if (addedNames.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    const Text('New people',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    Text(addedNames.join(', ')),
+                  ],
+                  if (changeLines.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    const Text('Updated fields',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    for (final l in changeLines)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(l),
+                      ),
+                  ],
+                  const SizedBox(height: 10),
+                  const Text(
+                      'Fields that are the same, and subjects and forms, are '
+                      'not touched.',
+                      style: TextStyle(fontSize: 12, color: Colors.black54)),
+                ],
+              ),
+            ),
+          ),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -42490,7 +42552,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
       for (final t in toSave) {
         await _service.save(t);
       }
-      _toast('Uploaded: $added added, $updated updated');
+      _toast('Uploaded: $added added, $updated updated, $unchanged unchanged');
     } catch (e) {
       _toast('Upload failed: ${'$e'.replaceFirst('Exception: ', '')}');
     } finally {
