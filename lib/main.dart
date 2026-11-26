@@ -41448,6 +41448,9 @@ class TeacherInfo {
   /// Everybody except the non-teaching "Staff" role.
   bool get isTeaching => role != 'Staff';
 
+  /// Head teacher / Deputy head: shown as "Administration".
+  bool get isAdministration => role == 'Head teacher' || role == 'Deputy head';
+
   String get initials {
     final parts =
     name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
@@ -42296,7 +42299,8 @@ class TeachersScreen extends StatefulWidget {
 class _TeachersScreenState extends State<TeachersScreen> {
   final _service = TeacherService();
   final _search = TextEditingController();
-  String _filter = 'All'; // All | Teaching | Staff
+  String _filter = 'All'; // All | Teaching | Administration | Staff
+  bool _busy = false;
 
   @override
   void dispose() {
@@ -42334,9 +42338,170 @@ class _TeachersScreenState extends State<TeachersScreen> {
     }
   }
 
+  static String _csv(String v) =>
+      RegExp(r'[",\r\n]').hasMatch(v) ? '"${v.replaceAll('"', '""')}"' : v;
+
+  /// Downloads everybody (teachers, administration and staff) as a CSV file
+  /// that opens in Excel. The same file can be uploaded again.
+  Future<void> _download() async {
+    try {
+      final all = await _service.watch().first;
+      final sb = StringBuffer(
+          'Name,Role,Gender,Phone,Email,Subjects and forms\r\n');
+      for (final t in all) {
+        sb.write([
+          t.name,
+          t.role,
+          t.gender,
+          t.phone,
+          t.email,
+          t.assignments.isEmpty
+              ? [...t.subjects, ...t.forms].join(', ')
+              : assignmentsText(t.assignments),
+        ].map(_csv).join(','));
+        sb.write('\r\n');
+      }
+      final bytes = Uint8List.fromList(utf8.encode('\uFEFF$sb'));
+      final path = await _downloadInBrowser(
+          bytes, 'Teachers-and-staff.csv', 'text/csv');
+      if (path != null || kIsWeb) _toast('Staff file saved (${all.length} people)');
+    } catch (e) {
+      _toast('Download failed: $e');
+    }
+  }
+
+  static String _roleFrom(String raw) {
+    final r = raw.trim().toLowerCase();
+    if (r.isEmpty) return 'Teacher';
+    if (r.contains('deputy')) return 'Deputy head';
+    if (r.contains('head') || r.contains('admin') || r.contains('principal')) {
+      return 'Head teacher';
+    }
+    if (r.contains('staff')) return 'Staff';
+    return 'Teacher';
+  }
+
+  static String _genderFrom(String raw) {
+    final g = raw.trim().toLowerCase();
+    if (g.startsWith('m')) return 'Male';
+    if (g.startsWith('f')) return 'Female';
+    return '';
+  }
+
+  /// Uploads a CSV (columns: Name, Role, Gender, Phone, Email). People that
+  /// already exist (same email, phone or name) are updated, the others added.
+  Future<void> _upload() async {
+    try {
+      final res = await FilePicker.platform.pickFiles(
+        withData: true,
+        type: FileType.custom,
+        allowedExtensions: ['csv', 'txt'],
+      );
+      if (res == null || res.files.isEmpty) return;
+      final bytes = res.files.first.bytes;
+      if (bytes == null) throw Exception('Could not read the file.');
+      final rows = SchoolService.parseCsv(utf8.decode(bytes, allowMalformed: true));
+      if (rows.length < 2) throw Exception('The file has no rows.');
+      final head = [for (final h in rows.first) h.trim().toLowerCase()];
+      int col(List<String> names) {
+        for (var i = 0; i < head.length; i++) {
+          if (names.any((n) => head[i] == n || head[i].startsWith(n))) return i;
+        }
+        return -1;
+      }
+
+      final iName = col(['name', 'full name']);
+      final iRole = col(['role']);
+      final iGender = col(['gender', 'sex']);
+      final iPhone = col(['phone', 'mobile', 'tel']);
+      final iEmail = col(['email']);
+      if (iName < 0) {
+        throw Exception('The first row must have a "Name" column '
+            '(optional: Role, Gender, Phone, Email).');
+      }
+      String cell(List<String> r, int i) =>
+          (i >= 0 && i < r.length) ? r[i].trim() : '';
+
+      final existing = await _service.watch().first;
+      final toSave = <TeacherInfo>[];
+      var added = 0, updated = 0;
+      for (final r in rows.skip(1)) {
+        final name = cell(r, iName);
+        if (name.isEmpty) continue;
+        final phone = cell(r, iPhone);
+        final email = cell(r, iEmail).toLowerCase();
+        final role = iRole >= 0 ? _roleFrom(cell(r, iRole)) : null;
+        final gender = _genderFrom(cell(r, iGender));
+        TeacherInfo? old;
+        for (final e in existing) {
+          if ((email.isNotEmpty && e.email.toLowerCase() == email) ||
+              (phone.isNotEmpty && e.phone == phone) ||
+              e.name.trim().toLowerCase() == name.toLowerCase()) {
+            old = e;
+            break;
+          }
+        }
+        if (old == null) {
+          toSave.add(TeacherInfo(
+              id: '',
+              name: name,
+              role: role ?? 'Teacher',
+              gender: gender,
+              phone: phone,
+              email: email));
+          added++;
+        } else {
+          toSave.add(TeacherInfo(
+            id: old.id,
+            name: name,
+            role: role ?? old.role,
+            gender: gender.isNotEmpty ? gender : old.gender,
+            phone: phone.isNotEmpty ? phone : old.phone,
+            email: email.isNotEmpty ? email : old.email,
+            subjects: old.subjects,
+            forms: old.forms,
+            assignments: old.assignments,
+            formClasses: old.formClasses,
+            allSections: old.allSections,
+          ));
+          updated++;
+        }
+      }
+      if (toSave.isEmpty) throw Exception('No names found in the file.');
+      if (!mounted) return;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Upload staff file'),
+          content: Text('$added new and $updated existing people will be '
+              'saved. Subjects and forms of existing people are kept.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Upload')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+      setState(() => _busy = true);
+      for (final t in toSave) {
+        await _service.save(t);
+      }
+      _toast('Uploaded: $added added, $updated updated');
+    } catch (e) {
+      _toast('Upload failed: ${'$e'.replaceFirst('Exception: ', '')}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   bool _matches(TeacherInfo t) {
-    if (_filter == 'Teaching' && !t.isTeaching) return false;
-    if (_filter == 'Staff' && t.isTeaching) return false;
+    if (_filter == 'Teaching' && t.role != 'Teacher') return false;
+    if (_filter == 'Administration' && !t.isAdministration) return false;
+    if (_filter == 'Staff' && t.role != 'Staff') return false;
     final q = _search.text.trim().toLowerCase();
     if (q.isEmpty) return true;
     return t.name.toLowerCase().contains(q) ||
@@ -42586,7 +42751,18 @@ class _TeachersScreenState extends State<TeachersScreen> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('Teachers & Staff')),
+      appBar: AppBar(title: const Text('Teachers & Staff'), actions: [
+        IconButton(
+          tooltip: 'Download staff file (CSV)',
+          icon: const Icon(Icons.download),
+          onPressed: _busy ? null : _download,
+        ),
+        IconButton(
+          tooltip: 'Upload staff file (CSV)',
+          icon: const Icon(Icons.upload_file),
+          onPressed: _busy ? null : _upload,
+        ),
+      ]),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _edit(),
         icon: const Icon(Icons.person_add),
@@ -42601,7 +42777,9 @@ class _TeachersScreenState extends State<TeachersScreen> {
           }
           final all = snap.data!;
           final shown = all.where(_matches).toList();
-          final teachingN = all.where((t) => t.isTeaching).length;
+          final teachingN = all.where((t) => t.role == 'Teacher').length;
+          final adminN = all.where((t) => t.isAdministration).length;
+          final staffN = all.where((t) => t.role == 'Staff').length;
           return Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
@@ -42644,8 +42822,10 @@ class _TeachersScreenState extends State<TeachersScreen> {
                           const SizedBox(width: 10),
                           _stat('Teaching', teachingN, Icons.school, 'Teaching'),
                           const SizedBox(width: 10),
-                          _stat('Staff', all.length - teachingN,
-                              Icons.badge, 'Staff'),
+                          _stat('Administration', adminN,
+                              Icons.admin_panel_settings, 'Administration'),
+                          const SizedBox(width: 10),
+                          _stat('Staff', staffN, Icons.badge, 'Staff'),
                         ]),
                       ]),
                     ),
