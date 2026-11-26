@@ -21633,22 +21633,54 @@ class _StudentsScreenState extends State<StudentsScreen> {
     }
   }
 
-  Future<void> _exportList(
-      List<StudentInfo> shown, Map<String, SectionInfo> secById) {
-    final b = StringBuffer('Class,Student name,Phone,Gender,Primary school,'
-        'EMIS ID,Certificate/Transfer\r\n');
-    for (final s in shown) {
-      b.write('${_csvCell(secById[s.sectionId]?.label ?? '')},'
-          '${_csvCell(s.name)},${_csvCell(s.phone)},${_csvCell(s.gender)},'
-          '${_csvCell(s.primarySchool)},${_csvCell(s.emisId)},'
-          '${_csvCell(s.certificate)}\r\n');
+  Future<void> _saveXlsx(String fileName, Uint8List bytes) async {
+    try {
+      final path = await _downloadInBrowser(bytes, fileName,
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      _toast(
+          path == null && !kIsWeb
+              ? 'Download cancelled (nothing was saved).'
+              : 'Saved $fileName${path == null ? '' : '\nSaved to: $path'}',
+          seconds: 8);
+    } catch (e) {
+      _toast('Download failed: ${_err(e)}');
     }
-    return _saveCsv('Students-${DateTime.now().year}.csv', b.toString());
   }
 
-  Future<void> _template() =>
-      _saveCsv('Students-template.csv',
-          'Class,Student name,Phone,Gender,Primary school,EMIS ID,Certificate/Transfer\r\n');
+  static const _studentHead = [
+    'Class',
+    'Student name',
+    'Phone',
+    'Gender',
+    'Primary school',
+    'EMIS ID',
+    'Certificate/Transfer'
+  ];
+
+  Future<void> _exportList(
+      List<StudentInfo> shown, Map<String, SectionInfo> secById) {
+    final bytes = buildSimpleXlsx(
+      sheetName: 'Students',
+      head: _studentHead,
+      rows: [
+        for (final s in shown)
+          [
+            secById[s.sectionId]?.label ?? '',
+            s.name,
+            s.phone,
+            s.gender,
+            s.primarySchool,
+            s.emisId,
+            s.certificate,
+          ]
+      ],
+    );
+    return _saveXlsx('Students-${DateTime.now().year}.xlsx', bytes);
+  }
+
+  Future<void> _template() => _saveXlsx(
+      'Students-template.xlsx',
+      buildSimpleXlsx(sheetName: 'Students', head: _studentHead, rows: const []));
 
 // ---------------- Screen ----------------
   Widget _frame(Widget body,
@@ -22632,7 +22664,7 @@ class _StudentsScreenState extends State<StudentsScreen> {
                   child: ListTile(
                       dense: true,
                       leading: Icon(Icons.table_chart, color: Color(0xFF1D6F42)),
-                      title: Text('Download this list (CSV)'))),
+                      title: Text('Download this list (Excel)'))),
               PopupMenuItem(
                   value: 'template',
                   child: ListTile(
@@ -42289,6 +42321,104 @@ Future<void> editTeacherDialog(BuildContext context,
   }
 }
 
+/// Builds a one-sheet Excel (.xlsx) file. Every value is stored as text (so
+/// phone numbers keep their digits) and each column is sized to fit its
+/// longest value (min 8, max 60 characters).
+Uint8List buildSimpleXlsx({
+  required String sheetName,
+  required List<String> head,
+  required List<List<String>> rows,
+}) {
+  String colName(int i) {
+    var n = i + 1;
+    var s = '';
+    while (n > 0) {
+      final m = (n - 1) % 26;
+      s = String.fromCharCode(65 + m) + s;
+      n = (n - 1) ~/ 26;
+    }
+    return s;
+  }
+
+  String cell(int c, int r, String v, int style) =>
+      '<c r="${colName(c)}$r" s="$style" t="inlineStr"><is>'
+      '<t xml:space="preserve">${ExamService._xml(v)}</t></is></c>';
+
+  // auto-fit: widest value in each column
+  final widths = [for (final h in head) h.length + 4.0];
+  for (final row in rows) {
+    for (var i = 0; i < head.length && i < row.length; i++) {
+      final w = row[i].length + 3.0;
+      if (w > widths[i]) widths[i] = w;
+    }
+  }
+  for (var i = 0; i < widths.length; i++) {
+    widths[i] = widths[i].clamp(8.0, 60.0).toDouble();
+  }
+
+  final sheetRows = StringBuffer('<row r="1">');
+  for (var i = 0; i < head.length; i++) {
+    sheetRows.write(cell(i, 1, head[i], 1));
+  }
+  sheetRows.write('</row>');
+  var r = 2;
+  for (final row in rows) {
+    sheetRows.write('<row r="$r">');
+    for (var i = 0; i < head.length && i < row.length; i++) {
+      if (row[i].isNotEmpty) sheetRows.write(cell(i, r, row[i], 0));
+    }
+    sheetRows.write('</row>');
+    r++;
+  }
+  const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  final cols = StringBuffer('<cols>');
+  for (var i = 0; i < widths.length; i++) {
+    cols.write('<col min="${i + 1}" max="${i + 1}" width="${widths[i]}" customWidth="1"/>');
+  }
+  cols.write('</cols>');
+  final safeName = sheetName.replaceAll(RegExp(r'[\\/?*\[\]:]'), ' ');
+  final files = <String, String>{
+    '[Content_Types].xml': '$xmlHead<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>',
+    '_rels/.rels': '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="$rel/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>',
+    'xl/workbook.xml': '$xmlHead<workbook xmlns="$ns" xmlns:r="$rel">'
+        '<sheets><sheet name="${ExamService._xml(safeName)}" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="$rel/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="$rel/styles" Target="styles.xml"/>'
+        '</Relationships>',
+    'xl/styles.xml': '$xmlHead<styleSheet xmlns="$ns">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>'
+        '<fills count="3"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF3498DB"/><bgColor indexed="64"/></patternFill></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+        '</styleSheet>',
+    'xl/worksheets/sheet1.xml': '$xmlHead<worksheet xmlns="$ns">'
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        '$cols<sheetData>$sheetRows</sheetData></worksheet>',
+  };
+  final out = zip.Archive();
+  files.forEach((name, text) {
+    final data = utf8.encode(text);
+    out.addFile(zip.ArchiveFile(name, data.length, data));
+  });
+  return Uint8List.fromList(zip.ZipEncoder().encode(out)!);
+}
+
 class TeachersScreen extends StatefulWidget {
   const TeachersScreen({super.key});
 
@@ -42341,33 +42471,50 @@ class _TeachersScreenState extends State<TeachersScreen> {
   static String _csv(String v) =>
       RegExp(r'[",\r\n]').hasMatch(v) ? '"${v.replaceAll('"', '""')}"' : v;
 
-  /// Downloads everybody (teachers, administration and staff) as a CSV file
-  /// that opens in Excel. The same file can be uploaded again.
+  /// Downloads everybody (teachers, administration and staff) as an Excel
+  /// (.xlsx) file. The same file can be uploaded again.
   Future<void> _download() async {
     try {
       final all = await _service.watch().first;
-      final sb = StringBuffer(
-          'Name,Role,Gender,Phone,Email,Subjects and forms\r\n');
-      for (final t in all) {
-        sb.write([
-          t.name,
-          t.role,
-          t.gender,
-          t.phone,
-          t.email,
-          t.assignments.isEmpty
-              ? [...t.subjects, ...t.forms].join(', ')
-              : assignmentsText(t.assignments),
-        ].map(_csv).join(','));
-        sb.write('\r\n');
-      }
-      final bytes = Uint8List.fromList(utf8.encode('\uFEFF$sb'));
+      final bytes = _buildStaffXlsx(all);
       final path = await _downloadInBrowser(
-          bytes, 'Teachers-and-staff.csv', 'text/csv');
+          bytes,
+          'Teachers-and-staff.xlsx',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       if (path != null || kIsWeb) _toast('Staff file saved (${all.length} people)');
     } catch (e) {
       _toast('Download failed: $e');
     }
+  }
+
+  static Uint8List _buildStaffXlsx(List<TeacherInfo> all) {
+    return buildSimpleXlsx(
+      sheetName: 'Teachers and staff',
+      head: const ['Name', 'Role', 'Gender', 'Phone', 'Email', 'Subjects and forms'],
+      rows: [
+        for (final t in all)
+          [
+            t.name,
+            t.role,
+            t.gender,
+            t.phone,
+            t.email,
+            t.assignments.isEmpty
+                ? [...t.subjects, ...t.forms].join(', ')
+                : assignmentsText(t.assignments),
+          ]
+      ],
+    );
+  }
+
+  /// Excel may turn a phone number into 6.34E+08: bring the digits back.
+  static String _phoneFrom(String raw) {
+    final v = raw.trim();
+    if (RegExp(r'^\d+(\.\d+)?[eE]\+?\d+$').hasMatch(v)) {
+      final d = double.tryParse(v);
+      if (d != null) return d.toStringAsFixed(0);
+    }
+    return v.endsWith('.0') ? v.substring(0, v.length - 2) : v;
   }
 
   static String _roleFrom(String raw) {
@@ -42388,19 +42535,22 @@ class _TeachersScreenState extends State<TeachersScreen> {
     return '';
   }
 
-  /// Uploads a CSV (columns: Name, Role, Gender, Phone, Email). People that
+  /// Uploads an Excel (.xlsx) or CSV file (columns: Name, Role, Gender, Phone, Email). People that
   /// already exist (same email, phone or name) are updated, the others added.
   Future<void> _upload() async {
     try {
       final res = await FilePicker.platform.pickFiles(
         withData: true,
         type: FileType.custom,
-        allowedExtensions: ['csv', 'txt'],
+        allowedExtensions: ['xlsx', 'csv', 'txt'],
       );
       if (res == null || res.files.isEmpty) return;
       final bytes = res.files.first.bytes;
       if (bytes == null) throw Exception('Could not read the file.');
-      final rows = SchoolService.parseCsv(utf8.decode(bytes, allowMalformed: true));
+      final isXlsx = (res.files.first.extension ?? '').toLowerCase() == 'xlsx';
+      final rows = isXlsx
+          ? SchoolService.parseXlsx(bytes)
+          : SchoolService.parseCsv(utf8.decode(bytes, allowMalformed: true));
       if (rows.length < 2) throw Exception('The file has no rows.');
       final head = [for (final h in rows.first) h.trim().toLowerCase()];
       int col(List<String> names) {
@@ -42430,7 +42580,7 @@ class _TeachersScreenState extends State<TeachersScreen> {
       for (final r in rows.skip(1)) {
         final name = cell(r, iName);
         if (name.isEmpty) continue;
-        final phone = cell(r, iPhone);
+        final phone = _phoneFrom(cell(r, iPhone));
         final email = cell(r, iEmail).toLowerCase();
         final role = iRole >= 0 ? _roleFrom(cell(r, iRole)) : null;
         final gender = _genderFrom(cell(r, iGender));
@@ -42815,12 +42965,12 @@ class _TeachersScreenState extends State<TeachersScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Teachers & Staff'), actions: [
         IconButton(
-          tooltip: 'Download staff file (CSV)',
+          tooltip: 'Download staff file (Excel)',
           icon: const Icon(Icons.download),
           onPressed: _busy ? null : _download,
         ),
         IconButton(
-          tooltip: 'Upload staff file (CSV)',
+          tooltip: 'Upload staff file (Excel or CSV)',
           icon: const Icon(Icons.upload_file),
           onPressed: _busy ? null : _upload,
         ),
