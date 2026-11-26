@@ -22553,6 +22553,10 @@ class _StudentsScreenState extends State<StudentsScreen> {
                                           ? Colors.orange.shade800
                                           : Colors.black87)),
                             ),
+                            if (s.phoneText.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              WhatsAppButton(s.phoneText),
+                            ],
                           ]),
                         ],
                       ),
@@ -22778,14 +22782,11 @@ class _StudentProfileCard extends StatelessWidget {
               child: Padding(
                 padding: const EdgeInsets.all(14),
                 child: Row(children: [
-                  CircleAvatar(
+                  EditableAvatar(
+                    name: name,
                     radius: 28,
                     backgroundColor: cs.primaryContainer,
-                    child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
-                        style: TextStyle(
-                            fontSize: 24,
-                            fontWeight: FontWeight.bold,
-                            color: cs.onPrimaryContainer)),
+                    foregroundColor: cs.onPrimaryContainer,
                   ),
                   const SizedBox(width: 14),
                   Expanded(
@@ -41163,9 +41164,7 @@ class _PermissionsCardState extends State<_PermissionsCard> {
       tilePadding: EdgeInsets.zero,
       childrenPadding: const EdgeInsets.fromLTRB(0, 0, 0, 12),
       expandedCrossAxisAlignment: CrossAxisAlignment.start,
-      leading: CircleAvatar(
-        child: Text(title.isEmpty ? '?' : title[0].toUpperCase()),
-      ),
+      leading: UserAvatar(uid: u.uid, name: title),
       title: Text(isMe ? '$title (you)' : title),
       trailing: u.approved
           ? null
@@ -41583,6 +41582,216 @@ Future<bool> notifyTeacherUser({
   return true;
 }
 
+// ======================= PROFILE PHOTOS =======================
+/// Profile photos of every account (admin, teacher / staff, student...).
+/// Stored as a small square image in Firestore: profilePhotos/{uid}
+/// -> { data: Blob, updatedAt }. Kept apart from users/{uid} so the lists
+/// that read the users do not become heavy.
+class ProfilePhotos {
+  static const int _size = 256; // saved photo: 256 x 256 px
+  static const int _maxPickBytes = 20 * 1024 * 1024;
+
+  static DocumentReference<Map<String, dynamic>> _doc(String uid) =>
+      FirebaseFirestore.instance.collection('profilePhotos').doc(uid);
+
+  static Stream<Uint8List?> watch(String uid) => _doc(uid).snapshots().map((d) {
+        final v = d.data()?['data'];
+        if (v is Blob && v.bytes.isNotEmpty) return v.bytes;
+        return null;
+      });
+
+  /// Crops the picture to a centred square and shrinks it (PNG).
+  static Future<Uint8List> _square(Uint8List src) async {
+    final codec = await ui.instantiateImageCodec(src, targetWidth: 640);
+    final frame = await codec.getNextFrame();
+    final img = frame.image;
+    final side = img.width < img.height ? img.width : img.height;
+    final srcRect = Rect.fromLTWH((img.width - side) / 2,
+        (img.height - side) / 2, side.toDouble(), side.toDouble());
+    final dst = Rect.fromLTWH(0, 0, _size.toDouble(), _size.toDouble());
+    final rec = ui.PictureRecorder();
+    final canvas = Canvas(rec);
+    canvas.drawImageRect(
+        img, srcRect, dst, Paint()..filterQuality = FilterQuality.high);
+    final out = await rec.endRecording().toImage(_size, _size);
+    final data = await out.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
+    out.dispose();
+    if (data == null) throw 'The picture could not be converted.';
+    return data.buffer.asUint8List();
+  }
+
+  /// Lets the signed-in person choose a picture and saves it as the own
+  /// profile photo.
+  static Future<void> pickAndSave(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    try {
+      final res = await FilePicker.platform
+          .pickFiles(type: FileType.image, withData: true);
+      if (res == null || res.files.isEmpty) return;
+      final bytes = res.files.first.bytes;
+      if (bytes == null) throw 'The picture could not be read.';
+      if (bytes.length > _maxPickBytes) {
+        throw 'The picture is too big (maximum 20 MB).';
+      }
+      final small = await _square(bytes);
+      await _doc(uid).set({
+        'data': Blob(small),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      messenger.showSnackBar(
+          const SnackBar(content: Text('Profile photo saved.')));
+    } catch (e) {
+      messenger.showSnackBar(
+          SnackBar(content: Text('Could not save the photo: $e')));
+    }
+  }
+
+  static Future<void> removeMine(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    try {
+      await _doc(uid).delete();
+      messenger.showSnackBar(
+          const SnackBar(content: Text('Profile photo removed.')));
+    } catch (e) {
+      messenger.showSnackBar(
+          SnackBar(content: Text('Could not remove the photo: $e')));
+    }
+  }
+}
+
+/// Round picture of a person: the profile photo when there is one, else the
+/// first letter of the name.
+class UserAvatar extends StatelessWidget {
+  final String uid;
+  final String name;
+  final double radius;
+  final Color? backgroundColor;
+  final Color? foregroundColor;
+  const UserAvatar({
+    super.key,
+    required this.uid,
+    required this.name,
+    this.radius = 20,
+    this.backgroundColor,
+    this.foregroundColor,
+  });
+
+  static Widget _letter(String name, double radius, Color? bg, Color? fg) =>
+      CircleAvatar(
+        radius: radius,
+        backgroundColor: bg,
+        foregroundColor: fg,
+        child: Text(name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+            style: TextStyle(
+                fontSize: radius * 0.85, fontWeight: FontWeight.bold)),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    if (uid.isEmpty) {
+      return _letter(name, radius, backgroundColor, foregroundColor);
+    }
+    return StreamBuilder<Uint8List?>(
+      stream: ProfilePhotos.watch(uid),
+      builder: (context, snap) {
+        final bytes = snap.data;
+        if (bytes == null) {
+          return _letter(name, radius, backgroundColor, foregroundColor);
+        }
+        return CircleAvatar(
+          radius: radius,
+          backgroundColor: backgroundColor,
+          backgroundImage: MemoryImage(bytes),
+        );
+      },
+    );
+  }
+}
+
+/// The signed-in person's own photo: tap it to add, change or remove it.
+class EditableAvatar extends StatelessWidget {
+  final String name;
+  final double radius;
+  final Color? backgroundColor;
+  final Color? foregroundColor;
+  const EditableAvatar({
+    super.key,
+    required this.name,
+    this.radius = 28,
+    this.backgroundColor,
+    this.foregroundColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    return StreamBuilder<Uint8List?>(
+      stream: uid.isEmpty ? null : ProfilePhotos.watch(uid),
+      builder: (context, snap) {
+        final has = snap.data != null;
+        return Tooltip(
+          message: has ? 'Change profile photo' : 'Add profile photo',
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: uid.isEmpty
+                ? null
+                : () => showModalBottomSheet<void>(
+                      context: context,
+                      builder: (ctx) => SafeArea(
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          ListTile(
+                            leading: const Icon(Icons.photo_library_outlined),
+                            title: Text(has ? 'Choose a new photo' : 'Choose a photo'),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              ProfilePhotos.pickAndSave(context);
+                            },
+                          ),
+                          if (has)
+                            ListTile(
+                              leading: const Icon(Icons.delete_outline,
+                                  color: Colors.red),
+                              title: const Text('Remove photo',
+                                  style: TextStyle(color: Colors.red)),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                ProfilePhotos.removeMine(context);
+                              },
+                            ),
+                        ]),
+                      ),
+                    ),
+            child: Stack(clipBehavior: Clip.none, children: [
+              UserAvatar(
+                  uid: uid,
+                  name: name,
+                  radius: radius,
+                  backgroundColor: backgroundColor,
+                  foregroundColor: foregroundColor),
+              Positioned(
+                right: -2,
+                bottom: -2,
+                child: CircleAvatar(
+                  radius: radius * 0.32 < 9 ? 9 : radius * 0.32,
+                  backgroundColor: Theme.of(context).colorScheme.primary,
+                  child: Icon(Icons.camera_alt,
+                      size: (radius * 0.32 < 9 ? 9 : radius * 0.32) * 1.1,
+                      color: Theme.of(context).colorScheme.onPrimary),
+                ),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// Name, role and email of the signed-in person in the app bar. Tap it to see
 /// the full details (phone, subjects and forms of a teacher / staff member).
 class AccountBadge extends StatefulWidget {
@@ -41629,8 +41838,7 @@ class _AccountBadgeState extends State<AccountBadge> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Row(children: [
-          CircleAvatar(
-              child: Text(TeacherInfo(id: '', name: name).initials)),
+          EditableAvatar(name: name, radius: 26),
           const SizedBox(width: 12),
           Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
         ]),
@@ -41638,6 +41846,11 @@ class _AccountBadgeState extends State<AccountBadge> {
           width: 380,
           child: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text('Tap your picture to add or change your photo.',
+                    style: TextStyle(fontSize: 12, color: Colors.black54)),
+              ),
               _row(Icons.badge_outlined, 'Role', role),
               if (t != null && t.gender.isNotEmpty)
                 _row(Icons.wc_outlined, 'Gender', t.gender),
@@ -41700,25 +41913,31 @@ class _AccountBadgeState extends State<AccountBadge> {
               onTap: () =>
                   _details(name, role, email, t, hideEmail: isStudent),
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 230),
+                constraints: const BoxConstraints(maxWidth: 270),
                 child: Padding(
                   padding:
                   const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 13, fontWeight: FontWeight.w600)),
-                      Text(subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 11)),
-                    ],
-                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w600)),
+                          Text(subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    UserAvatar(uid: user?.uid ?? '', name: name, radius: 16),
+                  ]),
                 ),
               ),
             );
@@ -42419,6 +42638,84 @@ Uint8List buildSimpleXlsx({
   return Uint8List.fromList(zip.ZipEncoder().encode(out)!);
 }
 
+/// Digits-only international number for WhatsApp ("252634187418"), or ''.
+/// Somali local numbers (9 digits starting with 6 or 7, or 0 + 9 digits)
+/// get the 252 country code.
+String whatsAppNumber(String raw) {
+  var d = raw.replaceAll(RegExp(r'[^0-9]'), '');
+  if (d.startsWith('00')) d = d.substring(2);
+  if (d.length == 10 && d.startsWith('0')) d = d.substring(1);
+  if (d.length == 9 && (d.startsWith('6') || d.startsWith('7'))) d = '252$d';
+  return d.length >= 10 && d.length <= 15 ? d : '';
+}
+
+/// Every phone number found in a text such as "2526341 / 2526339".
+List<String> whatsAppNumbers(String raw) {
+  final out = <String>[];
+  for (final p in raw.split(RegExp(r'[/,;\n]'))) {
+    final n = whatsAppNumber(p);
+    if (n.isNotEmpty && !out.contains(n)) out.add(n);
+  }
+  return out;
+}
+
+/// Small green WhatsApp button: opens a WhatsApp chat with the number
+/// (a menu lets you pick when there are several numbers).
+class WhatsAppButton extends StatelessWidget {
+  final String phones;
+  const WhatsAppButton(this.phones, {super.key});
+
+  static const _green = Color(0xFF25D366);
+
+  Future<void> _open(BuildContext context, String number) async {
+    var ok = false;
+    try {
+      ok = await launchUrl(Uri.parse('https://wa.me/$number'),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {}
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open WhatsApp')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final nums = whatsAppNumbers(phones);
+    if (nums.isEmpty) return const SizedBox.shrink();
+    const icon = Padding(
+      padding: EdgeInsets.all(3),
+      child: Icon(Icons.chat_rounded, size: 18, color: _green),
+    );
+    if (nums.length == 1) {
+      return Tooltip(
+        message: 'WhatsApp +${nums.first}',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _open(context, nums.first),
+          child: icon,
+        ),
+      );
+    }
+    return PopupMenuButton<String>(
+      tooltip: 'WhatsApp',
+      padding: EdgeInsets.zero,
+      onSelected: (n) => _open(context, n),
+      itemBuilder: (_) => [
+        for (final n in nums)
+          PopupMenuItem(
+              value: n,
+              child: Row(children: [
+                const Icon(Icons.chat_rounded, size: 18, color: _green),
+                const SizedBox(width: 8),
+                Text('WhatsApp +$n'),
+              ])),
+      ],
+      child: icon,
+    );
+  }
+}
+
 class TeachersScreen extends StatefulWidget {
   const TeachersScreen({super.key});
 
@@ -42909,6 +43206,8 @@ class _TeachersScreenState extends State<TeachersScreen> {
                                   Text(t.phone,
                                       style: const TextStyle(
                                           fontSize: 13, color: Colors.black87)),
+                                  const SizedBox(width: 4),
+                                  WhatsAppButton(t.phone),
                                 ],
                                 if (t.phone.isNotEmpty && t.email.isNotEmpty)
                                   const SizedBox(width: 14),
