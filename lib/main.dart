@@ -6907,6 +6907,76 @@ class AssignmentService {
   CollectionReference<Map<String, dynamic>> get _files =>
       _db.collection('assignmentFiles');
 
+  // A Firestore document holds about 1 MiB, so a bigger file is stored in
+  // parts: part 0 in assignmentFiles/{id} (with the details) and the others
+  // in assignmentFiles/{id}__p1, __p2 ... (same collection, same rules).
+  static const maxBytes = 6 * 1024 * 1024; // the biggest file accepted
+  static const _chunk = 640 * 1024; // raw bytes per part (~853 KB as base64)
+
+  Future<void> _put(String docId, Map<String, dynamic> data) =>
+      _files.doc(docId).set(data).timeout(const Duration(seconds: 60),
+          onTimeout: () {
+            throw Exception(
+                'Saving timed out. Check the internet connection and the Firestore rules '
+                    '(collection "assignmentFiles").');
+          });
+
+  /// Saves [bytes] with the details [meta]; the main document is written
+  /// last, so a half saved file is never shown.
+  Future<void> _storeBytes(String id, Uint8List bytes,
+      Map<String, dynamic> meta, void Function(String status)? onStatus) async {
+    final parts = bytes.isEmpty ? 1 : (bytes.length + _chunk - 1) ~/ _chunk;
+    Uint8List slice(int i) {
+      final end = (i + 1) * _chunk;
+      return bytes.sublist(i * _chunk, end > bytes.length ? bytes.length : end);
+    }
+
+    for (var i = 1; i < parts; i++) {
+      onStatus?.call('Saving part ${i + 1} of $parts...');
+      await _put('${id}__p$i', {'dataBase64': base64Encode(slice(i))});
+    }
+    await _put(id, {
+      ...meta,
+      'parts': parts,
+      'dataBase64': base64Encode(parts == 1 ? bytes : slice(0)),
+    });
+  }
+
+  /// The bytes of a stored file ([d] is its main document).
+  Future<Uint8List> _readBytes(String id, Map<String, dynamic> d) async {
+    final first = base64Decode(d['dataBase64'] as String);
+    final parts = (d['parts'] as num?)?.toInt() ?? 1;
+    if (parts <= 1) return first;
+    final out = BytesBuilder(copy: false)..add(first);
+    for (var i = 1; i < parts; i++) {
+      final c = (await _files.doc('${id}__p$i').get()).data();
+      if (c == null || c['dataBase64'] == null) {
+        throw Exception(
+            'A part of the file is missing. Please upload the assignment again.');
+      }
+      out.add(base64Decode(c['dataBase64'] as String));
+    }
+    return out.toBytes();
+  }
+
+  /// Deletes a stored file with all its parts.
+  Future<void> _deleteStored(String id) async {
+    var parts = 1;
+    try {
+      parts = ((await _files.doc(id).get()).data()?['parts'] as num?)
+          ?.toInt() ??
+          1;
+    } catch (_) {}
+    for (var i = 1; i < parts; i++) {
+      try {
+        await _files.doc('${id}__p$i').delete();
+      } catch (_) {}
+    }
+    try {
+      await _files.doc(id).delete();
+    } catch (_) {}
+  }
+
   static void _sortOldestFirst(List<AssignmentRecord> l) {
     final far = DateTime.now().add(const Duration(days: 1));
     l.sort((a, b) => (a.createdAt ?? far).compareTo(b.createdAt ?? far));
@@ -6992,9 +7062,7 @@ class AssignmentService {
     final snap = await _meta.where('subject', isEqualTo: subject).get();
     for (final d in snap.docs) {
       if ('${d.data()['form']}' != form) continue;
-      try {
-        await _files.doc(d.id).delete();
-      } catch (_) {}
+      await _deleteStored(d.id);
       await d.reference.delete();
     }
   }
@@ -7038,27 +7106,23 @@ class AssignmentService {
     final baseName = file.name.replaceAll(RegExp(r'\.[^.]+$'), '');
     final fileName = isDocx ? file.name : '$baseName.pdf';
     final kb = (stamped.length / 1024).round();
-    if (stamped.length > ExamService.maxFileBytes) {
+    if (stamped.length > maxBytes) {
       throw Exception(
-          'File is too large ($kb KB after adding the letterhead). The limit is 700 KB. '
-              'Please compress the file or use a smaller letterhead image.');
+          'File is too large ($kb KB after adding the letterhead). The limit is '
+              '${maxBytes ~/ (1024 * 1024)} MB. Please make its pictures smaller '
+              'or use a smaller letterhead image.');
     }
 
     onStatus?.call('Saving $kb KB...');
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final ref = _meta.doc();
-    await _files.doc(ref.id).set({
+    await _storeBytes(ref.id, stamped, {
       'fileName': fileName,
       'contentType': isDocx ? ExamService._docxMime : 'application/pdf',
-      'dataBase64': base64Encode(stamped),
       'size': stamped.length,
       'updatedBy': uid,
       'updatedAt': FieldValue.serverTimestamp(),
-    }).timeout(const Duration(seconds: 40), onTimeout: () {
-      throw Exception(
-          'Saving timed out. Check the internet connection and the Firestore rules '
-              '(collection "assignmentFiles").');
-    });
+    }, onStatus);
     await ref.set({
       'subject': subject,
       'form': form,
@@ -7086,16 +7150,14 @@ class AssignmentService {
     final name = '${_clean(r.form)}-${_clean(r.subject)}-'
         '${_clean(r.title.isEmpty ? 'Assignment' : r.title)}${_extOf(stored)}';
     await _downloadInBrowser(
-      base64Decode(d['dataBase64'] as String),
+      await _readBytes(r.id, d),
       name,
       (d['contentType'] as String?) ?? 'application/octet-stream',
     );
   }
 
   Future<void> delete(AssignmentRecord r) async {
-    try {
-      await _files.doc(r.id).delete();
-    } catch (_) {}
+    await _deleteStored(r.id);
     await _meta.doc(r.id).delete();
   }
 
@@ -7119,7 +7181,7 @@ class AssignmentService {
       final r = list[i];
       final d = docs[i].data();
       if (d == null || d['dataBase64'] == null) continue;
-      final bytes = base64Decode(d['dataBase64'] as String);
+      final bytes = await _readBytes(r.id, d);
       final ext = _extOf((d['fileName'] as String?) ?? r.fileName);
       final stem = '$year/${_clean(r.subject)}/${_clean(r.form)}-'
           '${_clean(r.subject)}-${_clean(r.title.isEmpty ? 'Assignment' : r.title)}';
