@@ -31812,6 +31812,9 @@ class _ReportMenuButton extends StatefulWidget {
   final bool enabled;
   final bool iconOnly;
   final String label;
+
+  /// Shown to teachers too (the Academic page); other reports are admin only.
+  final bool allowScoped;
   const _ReportMenuButton({
     required this.build,
     this.buildXlsx,
@@ -31820,6 +31823,7 @@ class _ReportMenuButton extends StatefulWidget {
     this.enabled = true,
     this.iconOnly = false,
     this.label = 'Report',
+    this.allowScoped = false,
   });
 
   @override
@@ -31871,7 +31875,9 @@ class _ReportMenuButtonState extends State<_ReportMenuButton> {
   @override
   Widget build(BuildContext context) {
 // only the administrator can see, download or print the report
-    if (teacherScope.value.scoped) return const SizedBox.shrink();
+    if (teacherScope.value.scoped && !widget.allowScoped) {
+      return const SizedBox.shrink();
+    }
     if (_busy) {
       return const Padding(
         padding: EdgeInsets.all(12),
@@ -40034,10 +40040,33 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
   void initState() {
     super.initState();
     _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
+    _pickOnly();
+    teacherScope.addListener(_autoPick); // the profile may load a moment later
+  }
+
+  /// A person who teaches only one form / one subject gets it selected.
+  bool _pickOnly() {
+    final sc = teacherScope.value;
+    final f = sc.formList, sb = sc.subjectList;
+    var changed = false;
+    if (_form == null && f.length == 1) {
+      _form = f.first;
+      changed = true;
+    }
+    if (_subject == null && sb.length == 1) {
+      _subject = sb.first;
+      changed = true;
+    }
+    return changed;
+  }
+
+  void _autoPick() {
+    if (mounted && _pickOnly()) setState(() {});
   }
 
   @override
   void dispose() {
+    teacherScope.removeListener(_autoPick);
     _teacher.dispose();
     _topics.dispose();
     for (final r in _rows) {
@@ -40324,27 +40353,27 @@ class _SchemeOfWorkGeneratorState extends State<SchemeOfWorkGenerator>
             icon: const Icon(Icons.auto_fix_high),
             label: Text(_rows.isEmpty ? 'Generate' : 'Generate again'),
           ),
-          if (_rows.isNotEmpty)
-            OutlinedButton.icon(
-              onPressed: () => _save(),
-              icon: const Icon(Icons.save_outlined),
-              label: const Text('Save'),
-            ),
-          if (_rows.isNotEmpty)
-            _ReportMenuButton(
-              label: 'Download / print',
-              fileName: () =>
-                  _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
-              build: () async => DailyAttendanceReport.pdf(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-              buildXlsx: () async => DailyAttendanceReport.xlsx(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-              buildDocx: () async => DailyAttendanceReport.docx(
-                  _tables(), _period,
-                  title: 'SCHEME OF WORK'),
-            ),
+          OutlinedButton.icon(
+            onPressed: _rows.isEmpty ? null : () => _save(),
+            icon: const Icon(Icons.save_outlined),
+            label: const Text('Save'),
+          ),
+          _ReportMenuButton(
+            allowScoped: true,
+            enabled: _rows.isNotEmpty,
+            label: 'Download / print',
+            fileName: () =>
+                _safeFile('Scheme-of-work-$_genSubject-$_genForm-$_genTerm'),
+            build: () async => DailyAttendanceReport.pdf(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+            buildXlsx: () async => DailyAttendanceReport.xlsx(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+            buildDocx: () async => DailyAttendanceReport.docx(
+                _tables(), _period,
+                title: 'SCHEME OF WORK'),
+          ),
         ]),
         for (final r in _rows)
           Card(
@@ -40544,7 +40573,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
   ];
 
   String? _form, _subject;
-  String _duration = '45';
+  String _duration = '40';
   DateTime _date = _acDay(DateTime.now());
   bool _generated = false;
   String? _error;
@@ -40567,10 +40596,111 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
     super.initState();
     _acFillTeacher(_teacher, () => mounted, () => setState(() {}));
     _loadSections();
+    if (_pickOnly()) _refreshFill();
+    teacherScope.addListener(_autoPick); // the profile may load a moment later
+  }
+
+  /// A person who teaches only one form / one subject gets it selected.
+  bool _pickOnly() {
+    final sc = teacherScope.value;
+    final f = sc.formList, sb = sc.subjectList;
+    var changed = false;
+    if (_form == null && f.length == 1) {
+      _form = f.first;
+      changed = true;
+    }
+    if (_subject == null && sb.length == 1) {
+      _subject = sb.first;
+      changed = true;
+    }
+    return changed;
+  }
+
+  void _autoPick() {
+    if (!mounted || !_pickOnly()) return;
+    setState(() {});
+    _refreshFill();
+  }
+
+  /// Topic from the scheme of work first, then the saved lesson plan of this
+  /// class and date (if there is one) on top of it.
+  Future<void> _refreshFill() async {
+    await _autoTopic();
+    await _loadSaved();
+  }
+
+  String? get _planId {
+    if (_form == null || _subject == null || _cls == null) return null;
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    return _safeFile('${_form}_${_subject}_${_cls!.label}_'
+        '${DateFormat('yyyy-MM-dd').format(_date)}_$uid');
+  }
+
+  /// Saves the lesson plan (Firestore: lessonPlans).
+  Future<void> _save() async {
+    final id = _planId;
+    if (!_generated || id == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await FirebaseFirestore.instance.collection('lessonPlans').doc(id).set({
+        'form': _form,
+        'subject': _subject,
+        'classId': _cls!.id,
+        'class': _cls!.label,
+        'date': DateFormat('yyyy-MM-dd').format(_date),
+        'duration': _duration,
+        'topic': _topic.text.trim(),
+        'subtopic': _subtopic.text.trim(),
+        'teacherId': FirebaseAuth.instance.currentUser?.uid ?? '',
+        'teacherName': _teacher.text.trim(),
+        'students': _count,
+        'times': _time,
+        'sections': {for (final e in _c.entries) e.key: e.value.text},
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      messenger.showSnackBar(const SnackBar(content: Text('Lesson plan saved')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+    }
+  }
+
+  /// Opens the lesson plan this person saved for the chosen class and date.
+  Future<void> _loadSaved() async {
+    final id = _planId;
+    if (id == null) return;
+    try {
+      final d = await FirebaseFirestore.instance
+          .collection('lessonPlans')
+          .doc(id)
+          .get();
+      if (!mounted || id != _planId || !d.exists) return;
+      final m = d.data() ?? const <String, dynamic>{};
+      setState(() {
+        final du = '${m['duration'] ?? ''}';
+        if (_durations.contains(du)) _duration = du;
+        _topic.text = '${m['topic'] ?? ''}';
+        _subtopic.text = '${m['subtopic'] ?? ''}';
+        final secs = m['sections'];
+        if (secs is Map) {
+          for (final k in _c.keys) {
+            _c[k]!.text = '${secs[k] ?? ''}';
+          }
+        }
+        final tm = m['times'];
+        _time
+          ..clear()
+          ..addAll(tm is Map
+              ? {for (final e in tm.entries) '${e.key}': '${e.value}'}
+              : <String, String>{});
+        _generated = true;
+        _match = 'Opened your saved lesson plan for this class and date.';
+      });
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    teacherScope.removeListener(_autoPick);
     for (final c in [_teacher, _topic, _subtopic, ..._c.values]) {
       c.dispose();
     }
@@ -40671,7 +40801,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
     }
     final sub = _subtopic.text.trim();
     final focus = sub.isEmpty ? t : '$sub ($t)';
-    final d = int.tryParse(_duration) ?? 45;
+    final d = int.tryParse(_duration) ?? 40;
     final intro = (d * 0.15).round();
     final dev = (d * 0.40).round();
     final prac = (d * 0.30).round();
@@ -40774,7 +40904,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
     );
     if (p == null || !mounted) return;
     setState(() => _date = _acDay(p));
-    _autoTopic();
+    _refreshFill();
   }
 
   @override
@@ -40804,14 +40934,14 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
                 _count = null;
               }
             });
-            _autoTopic();
+            _refreshFill();
           }, width: 160),
           _acDrop('Subject', _subject, subjects, (v) {
             setState(() => _subject = v);
-            _autoTopic();
+            _refreshFill();
           }, width: 230),
           _acDrop('Duration (min)', _duration, _durations,
-                  (v) => setState(() => _duration = v ?? '45'),
+                  (v) => setState(() => _duration = v ?? '40'),
               width: 150),
           SizedBox(
             height: 40,
@@ -40830,6 +40960,7 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
                 final c = _classes.where((x) => x.label == v).firstOrNull;
                 setState(() => _cls = c);
                 if (c != null) _loadCount(c);
+                _refreshFill();
               }, width: 150),
           if (_cls != null)
             Chip(
@@ -40880,20 +41011,26 @@ class _LessonPlanGeneratorState extends State<LessonPlanGenerator>
             icon: const Icon(Icons.auto_fix_high),
             label: Text(_generated ? 'Generate again' : 'Generate'),
           ),
-          if (_generated)
-            _ReportMenuButton(
-              label: 'Download / print',
-              fileName: () => _safeFile(
-                  'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
-              build: () async => LessonPlanReport.pdf(_details(), _planRows(),
-                  'Lesson plan - ${_topic.text.trim()}', _period),
-              buildXlsx: () async => DailyAttendanceReport.xlsx(
-                  _tables(), _period,
-                  title: 'LESSON PLAN'),
-              buildDocx: () async => DailyAttendanceReport.docx(
-                  _tables(), _period,
-                  title: 'LESSON PLAN'),
-            ),
+          OutlinedButton.icon(
+            onPressed: _generated && _cls != null ? _save : null,
+            icon: const Icon(Icons.save_outlined),
+            label: const Text('Save'),
+          ),
+          _ReportMenuButton(
+            allowScoped: true,
+            enabled: _generated,
+            label: 'Download / print',
+            fileName: () => _safeFile(
+                'Lesson-plan-$_subject-$_form-${DateFormat('yyyy-MM-dd').format(_date)}'),
+            build: () async => LessonPlanReport.pdf(_details(), _planRows(),
+                'Lesson plan - ${_topic.text.trim()}', _period),
+            buildXlsx: () async => DailyAttendanceReport.xlsx(
+                _tables(), _period,
+                title: 'LESSON PLAN'),
+            buildDocx: () async => DailyAttendanceReport.docx(
+                _tables(), _period,
+                title: 'LESSON PLAN'),
+          ),
         ]),
         if (_generated)
           for (final s in _sections)
