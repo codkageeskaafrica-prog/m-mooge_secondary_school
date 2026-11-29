@@ -23563,8 +23563,10 @@ final double? average, percent;
 final String? grade;
 final bool cheatedAll, belowMin;
 final List<String> scale;
+final List<String> missing; // subjects that have no mark
 final int attTotal, attPresent, attAbsent;
 const _RcData({
+this.missing = const [],
 required this.name,
 required this.studentNo,
 required this.className,
@@ -23844,6 +23846,19 @@ color: d.grade == null ? null : gradeColor(d.grade!)),
 ),
 ],
 ),
+if (d.missing.isNotEmpty) ...[
+pw.SizedBox(height: 6),
+pw.Container(
+width: double.infinity,
+padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+decoration: pw.BoxDecoration(
+border: pw.Border.all(color: line, width: 0.6)),
+child: pw.Text(
+safe('Subjects without marks (${d.missing.length}): '
+'${d.missing.join(', ')}'),
+style: const pw.TextStyle(fontSize: 9.5)),
+),
+],
 pw.SizedBox(height: 12),
 pw.Row(children: [
 box('${m(d.total)} / ${m(d.totalMax)}', 'TOTAL MARKS'),
@@ -25006,11 +25021,18 @@ final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
 final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
-// every subject of the school is listed; one without a mark shows "-"
 final subs = <String>[
-...ExamService.subjects,
+for (final s in ExamService.subjects)
+if (v.marks.containsKey(s) || v.cheatedSubs.contains(s)) s,
 for (final s in {...v.marks.keys, ...v.cheatedSubs})
 if (!ExamService.subjects.contains(s)) s,
+];
+// subjects that have no mark are listed apart, under the table
+final missing = v.cheatedAll
+? <String>[]
+    : [
+for (final s in ExamService.subjects)
+if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 var attTotal = 0, attPresent = 0;
 try {
@@ -25033,6 +25055,7 @@ form: widget.section.form,
 exam: v.exam,
 year: year,
 issued: DateFormat('dd-MM-yyyy').format(DateTime.now()),
+missing: missing,
 rows: [
 for (final s in subs)
 _RcRow(
@@ -25136,11 +25159,18 @@ final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
 final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final gs = g ?? 'F'; // grade used where an average exists
-// every subject of the school is listed; one without a mark shows "-"
 final subs = <String>[
-...ExamService.subjects,
+for (final s in ExamService.subjects)
+if (v.marks.containsKey(s) || v.cheatedSubs.contains(s)) s,
 for (final s in {...v.marks.keys, ...v.cheatedSubs})
 if (!ExamService.subjects.contains(s)) s,
+];
+// subjects that have no mark are listed apart, under the table
+final missing = v.cheatedAll
+? <String>[]
+    : [
+for (final s in ExamService.subjects)
+if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 final belowMin =
 limits.totalMin > 0 && avg != null && v.total < limits.totalMin;
@@ -25349,6 +25379,33 @@ td(gs, w: 40, bold: true, color: _gradeColor(gs)),
 ]),
 ),
 ),
+if (missing.isNotEmpty) ...[
+const SizedBox(height: 10),
+Container(
+width: double.infinity,
+padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+decoration: BoxDecoration(
+color: Colors.orange.withAlpha(24),
+borderRadius: BorderRadius.circular(10),
+border: Border.all(color: Colors.orange.withAlpha(90))),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Row(children: [
+const Icon(Icons.info_outline, size: 16, color: Color(0xFFB26A00)),
+const SizedBox(width: 6),
+Text('SUBJECTS WITHOUT MARKS (${missing.length})',
+style: const TextStyle(
+fontSize: 11.5,
+letterSpacing: 0.4,
+fontWeight: FontWeight.w800,
+color: Color(0xFFB26A00))),
+]),
+const SizedBox(height: 8),
+Wrap(spacing: 6, runSpacing: 6, children: [
+for (final s in missing) _tag(s, const Color(0xFFB26A00)),
+]),
+]),
+),
+],
 if (!v.cheatedAll && avg != null) ...[
 const SizedBox(height: 14),
 Row(children: [
