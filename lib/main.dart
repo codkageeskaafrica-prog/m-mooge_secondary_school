@@ -2730,6 +2730,12 @@ class ExamService {
     bool includeLogo = true,
   }) async {
     footer = footer.replaceAll('Teacher: ', '').replaceAll('Teacher:', '');
+    // a chosen PDF is uploaded as it is, so that is also what is previewed
+    if (file != null &&
+        (file.extension ?? '').toLowerCase() == 'pdf' &&
+        file.bytes != null) {
+      return (bytes: file.bytes!, isDocx: false, name: file.name);
+    }
     final letterhead = await getLetterhead();
     if (letterhead == null) {
       throw Exception(
@@ -2847,39 +2853,48 @@ class ExamService {
     void Function(String status)? onStatus,
   }) async {
     footer = footer.replaceAll('Teacher: ', '').replaceAll('Teacher:', '');
-    final letterhead = await getLetterhead();
-    if (letterhead == null) {
-      throw Exception(
-          'No school letterhead yet. Tap the image icon at the top to upload it first.');
-    }
-
     final bytes = file.bytes;
     if (bytes == null) throw Exception('Could not read file bytes.');
-    final isDocx = (file.extension ?? '').toLowerCase() == 'docx';
+    final ext = (file.extension ?? '').toLowerCase();
+    final isDocx = ext == 'docx';
+    final isPdf = ext == 'pdf';
 
-    onStatus?.call('Adding letterhead, exam heading and footer...');
-    final ExamHeadingText? heading = addHeading
-        ? (await getHeading())
-        .build(current.subject, current.form, marks: marks, time: allowedTime)
-        : null;
-    final Uint8List stamped = isDocx
-        ? await stampDocx(
-        docx: bytes,
-        letterhead: letterhead,
-        footer: footer,
-        heading: heading,
-        autoFormat: autoFormat,
-        numberQuestions: numberQuestions)
-        : await stampDocument(
-        file: file, letterhead: letterhead, footer: footer, heading: heading);
+    final Uint8List stamped;
+    if (isPdf) {
+      // a PDF is uploaded exactly as it is: no letterhead, heading or footer
+      stamped = bytes;
+    } else {
+      final letterhead = await getLetterhead();
+      if (letterhead == null) {
+        throw Exception(
+            'No school letterhead yet. Tap the image icon at the top to upload it first.');
+      }
+      onStatus?.call('Adding letterhead, exam heading and footer...');
+      final ExamHeadingText? heading = addHeading
+          ? (await getHeading())
+          .build(current.subject, current.form, marks: marks, time: allowedTime)
+          : null;
+      stamped = isDocx
+          ? await stampDocx(
+          docx: bytes,
+          letterhead: letterhead,
+          footer: footer,
+          heading: heading,
+          autoFormat: autoFormat,
+          numberQuestions: numberQuestions)
+          : await stampDocument(
+          file: file, letterhead: letterhead, footer: footer, heading: heading);
+    }
 
     final baseName = file.name.replaceAll(RegExp(r'\.[^.]+$'), '');
-    final fileName = isDocx ? file.name : '$baseName.pdf';
+    final fileName = (isDocx || isPdf) ? file.name : '$baseName.pdf';
     final kb = (stamped.length / 1024).round();
     if (stamped.length > maxFileBytes) {
-      throw Exception(
-          'File is too large ($kb KB after adding the letterhead). The limit is 700 KB. '
-              'Please compress the file or use a smaller letterhead image.');
+      throw Exception(isPdf
+          ? 'File is too large ($kb KB). The limit is 700 KB. '
+          'Please compress the PDF.'
+          : 'File is too large ($kb KB after adding the letterhead). The limit is 700 KB. '
+          'Please compress the file or use a smaller letterhead image.');
     }
 
     onStatus?.call('Saving $kb KB...');
@@ -3456,6 +3471,31 @@ class ExamService {
     );
   }
 
+  /// Sends the uploaded exam straight to the printer (PDF files). A Word file
+  /// cannot be printed from the app: it must be downloaded.
+  Future<void> printFile(ExamRecord r) async {
+    final snap = await _files.doc(ExamRecord.idFor(r.subject, r.form)).get();
+    final d = snap.data();
+    if (d == null || d['dataBase64'] == null) {
+      throw Exception('The file was not found.');
+    }
+    final stored = ((d['fileName'] as String?) ?? '').toLowerCase();
+    final type = '${d['contentType'] ?? ''}'.toLowerCase();
+    if (!stored.endsWith('.pdf') && !type.contains('pdf')) {
+      throw Exception(
+          'Word files cannot be printed from here. Download it and print '
+              'it from Word.');
+    }
+    String clean(String v) => v
+        .trim()
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '')
+        .replaceAll(RegExp(r'\s+'), '_');
+    await Printing.layoutPdf(
+      name: '${clean(r.form)}-${clean(r.subject)}-Exam',
+      onLayout: (_) async => base64Decode(d['dataBase64'] as String),
+    );
+  }
+
   /// Downloads EVERY uploaded exam as one ZIP:
   /// <year>/<Subject>/<Form>-<Subject>-<Month>-<Year>.<ext>
   /// Returns how many files were put in the ZIP.
@@ -3941,6 +3981,22 @@ class _UploadDialogState extends State<UploadDialog> {
                         ),
                       ),
                     IconButton(
+                      icon: const Icon(Icons.print),
+                      tooltip: 'Print',
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                        try {
+                          await widget.service.printFile(r);
+                        } catch (e) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                              content: Text(
+                                  '$e'.replaceFirst('Exception: ', ''))));
+                        }
+                      },
+                    ),
+                    IconButton(
                       icon: const Icon(Icons.download),
                       tooltip: 'Download',
                       onPressed: _busy
@@ -3988,8 +4044,10 @@ class _UploadDialogState extends State<UploadDialog> {
             ),
             const SizedBox(height: 6),
             const Text(
-              'Word (.docx) recommended; PDF and images also work. The school '
-                  'letterhead and the footer are added automatically to every page.',
+              'PDF files are uploaded exactly as they are (no letterhead, heading '
+                  'or footer is added) and can be printed from here. Word (.docx) '
+                  'files and images get the school letterhead and the footer on '
+                  'every page. Maximum 700 KB.',
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
             if (_status != null) ...[
