@@ -41800,6 +41800,248 @@ body: Center(child: CircularProgressIndicator()))
 // ======================= USERS & PERMISSIONS (Settings) =======================
 
 /// Administrator only: default access per role and the access of each user.
+/// "Change password" of another person (administrator), done inside the app.
+///
+/// A password can only be changed by the signed-in person, so the app signs
+/// in as that person on a second, separate Firebase app (the administrator
+/// stays signed in) and changes it there. For that it needs the CURRENT
+/// password: the default one (a teacher's e-mail / a student's phone number)
+/// is tried automatically; otherwise the administrator types it. A password
+/// that the person changed and nobody knows can only be reset by the e-mail
+/// link, which is offered when the account has a real e-mail address.
+class _SetPasswordDialog extends StatefulWidget {
+final UserProfile user;
+const _SetPasswordDialog({required this.user});
+
+@override
+State<_SetPasswordDialog> createState() => _SetPasswordDialogState();
+}
+
+class _SetPasswordDialogState extends State<_SetPasswordDialog> {
+final _pw = TextEditingController();
+final _pw2 = TextEditingController();
+final _cur = TextEditingController();
+bool _show = false, _busy = false, _askCurrent = false;
+String? _error;
+
+static Future<FirebaseAuth> _secondAuth() async {
+FirebaseApp app;
+try {
+app = Firebase.app('passwordChanger');
+} catch (_) {
+app = await Firebase.initializeApp(
+name: 'passwordChanger', options: DefaultFirebaseOptions.currentPlatform);
+}
+return FirebaseAuth.instanceFor(app: app);
+}
+
+String get _name {
+final u = widget.user;
+return u.name.isEmpty ? (u.email.isEmpty ? 'this user' : u.email) : u.name;
+}
+
+bool get _realEmail {
+final e = widget.user.email.trim();
+return e.isNotEmpty && !e.endsWith('@$kStudentEmailDomain');
+}
+
+@override
+void dispose() {
+_pw.dispose();
+_pw2.dispose();
+_cur.dispose();
+super.dispose();
+}
+
+Future<void> _save() async {
+if (_pw.text.length < 6) {
+setState(() => _error = 'The password needs at least 6 characters.');
+return;
+}
+if (_pw.text != _pw2.text) {
+setState(() => _error = 'The two passwords are not the same.');
+return;
+}
+final u = widget.user;
+final email = u.email.trim();
+if (email.isEmpty) {
+setState(() => _error = 'This user has no login e-mail on record.');
+return;
+}
+setState(() {
+_busy = true;
+_error = null;
+});
+// passwords to try: the typed current one, then the default ones
+final local = email.split('@').first;
+final tries = <String>{
+if (_cur.text.isNotEmpty) _cur.text,
+if (email.endsWith('@$kStudentEmailDomain')) local,
+if (u.phone.trim().isNotEmpty) u.phone.replaceAll(RegExp(r'\D'), ''),
+email.toLowerCase(),
+email,
+}.where((x) => x.length >= 6).toList();
+FirebaseAuth? auth;
+try {
+auth = await _secondAuth();
+for (final pw in tries) {
+try {
+final cred =
+await auth.signInWithEmailAndPassword(email: email, password: pw);
+await cred.user!.updatePassword(_pw.text);
+await auth.signOut();
+if (mounted) Navigator.pop(context, 'Password changed for $_name.');
+return;
+} on FirebaseAuthException catch (e) {
+if (e.code == 'invalid-credential' ||
+e.code == 'wrong-password' ||
+e.code == 'invalid-login-credentials') {
+continue; // not this one: try the next
+}
+if (e.code == 'user-not-found') {
+throw 'This user has no login account yet.';
+}
+if (e.code == 'too-many-requests') {
+throw 'Too many attempts. Wait a few minutes and try again.';
+}
+throw e.message ?? e.code;
+}
+}
+if (!mounted) return;
+setState(() {
+_busy = false;
+_askCurrent = true;
+_error = _cur.text.isEmpty
+? 'This person has already changed the password, so the app does '
+'not know the current one. Type the current password below'
+'${_realEmail ? ', or send a reset link by e-mail' : ''}.'
+    : 'The current password is not correct.';
+});
+} catch (e) {
+try {
+await auth?.signOut();
+} catch (_) {}
+if (!mounted) return;
+setState(() {
+_busy = false;
+_error = '$e';
+});
+}
+}
+
+Future<void> _sendEmail() async {
+setState(() {
+_busy = true;
+_error = null;
+});
+try {
+await FirebaseAuth.instance
+    .sendPasswordResetEmail(email: widget.user.email.trim());
+if (mounted) {
+Navigator.pop(
+context, 'Password reset link sent to ${widget.user.email}');
+}
+} on FirebaseAuthException catch (e) {
+if (!mounted) return;
+setState(() {
+_busy = false;
+_error = e.message ?? e.code;
+});
+}
+}
+
+@override
+Widget build(BuildContext context) {
+return AlertDialog(
+title: const Text('Change password'),
+content: SizedBox(
+width: 380,
+child: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text('New password for $_name'),
+const SizedBox(height: 12),
+TextField(
+controller: _pw,
+obscureText: !_show,
+enabled: !_busy,
+decoration: InputDecoration(
+labelText: 'New password',
+border: const OutlineInputBorder(),
+isDense: true,
+suffixIcon: IconButton(
+icon: Icon(
+_show ? Icons.visibility_off : Icons.visibility),
+onPressed: () => setState(() => _show = !_show),
+),
+),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _pw2,
+obscureText: !_show,
+enabled: !_busy,
+decoration: const InputDecoration(
+labelText: 'Repeat the new password',
+border: OutlineInputBorder(),
+isDense: true),
+onSubmitted: (_) => _busy ? null : _save(),
+),
+if (_askCurrent) ...[
+const SizedBox(height: 10),
+TextField(
+controller: _cur,
+obscureText: !_show,
+enabled: !_busy,
+decoration: const InputDecoration(
+labelText: 'Current password of this person',
+border: OutlineInputBorder(),
+isDense: true),
+onSubmitted: (_) => _busy ? null : _save(),
+),
+],
+if (widget.user.role == 'student')
+const Padding(
+padding: EdgeInsets.only(top: 8),
+child: Text(
+'The student keeps the phone number as username and '
+'signs in with this new password.',
+style: TextStyle(fontSize: 12, color: Colors.black54)),
+),
+if (_error != null)
+Padding(
+padding: const EdgeInsets.only(top: 10),
+child: Text(_error!,
+style: const TextStyle(color: Colors.red, fontSize: 13)),
+),
+],
+),
+),
+),
+actions: [
+TextButton(
+onPressed: _busy ? null : () => Navigator.pop(context),
+child: const Text('Cancel')),
+if (_realEmail)
+TextButton(
+onPressed: _busy ? null : _sendEmail,
+child: const Text('Send reset email instead')),
+FilledButton(
+onPressed: _busy ? null : _save,
+child: _busy
+? const SizedBox(
+width: 18,
+height: 18,
+child: CircularProgressIndicator(strokeWidth: 2))
+    : const Text('Set password'),
+),
+],
+);
+}
+}
+
 class _PermissionsCard extends StatefulWidget {
 /// 0 = everything, 1 = the users list only, 2 = the default access only.
 final int part;
@@ -41900,6 +42142,31 @@ await f();
 } catch (e) {
 if (c.mounted) _toast(c, 'Failed: $e');
 }
+}
+
+/// Administrator: type a new password for another person (see
+/// [_SetPasswordDialog] for how it is done and what its limit is).
+Future<void> _resetPassword(BuildContext c, UserProfile u) async {
+if (u.pending) {
+final name = u.name.isEmpty ? 'This user' : u.name;
+await showDialog<void>(
+context: c,
+builder: (ctx) => AlertDialog(
+title: const Text('No password to change yet'),
+content: Text('$name has not signed in yet, so no login account '
+'exists. Their first password is '
+'${u.role == 'student' ? 'their phone number' : 'their e-mail address'}.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+],
+),
+);
+return;
+}
+final msg = await showDialog<String>(
+context: c, builder: (_) => _SetPasswordDialog(user: u));
+if (msg != null && c.mounted) _toast(c, msg);
 }
 
 @override
@@ -42319,6 +42586,17 @@ _run(context,
     .set({..._base(u), 'role': v}, SetOptions(merge: true)));
 },
 ),
+if (!isMe) ...[
+const SizedBox(height: 10),
+Align(
+alignment: Alignment.centerLeft,
+child: OutlinedButton.icon(
+icon: const Icon(Icons.lock_reset, size: 18),
+label: const Text('Change password'),
+onPressed: () => _resetPassword(context, u),
+),
+),
+],
 const SizedBox(height: 12),
 Text(u.fullAccess ? 'Pages (administrators see all)' : 'Pages this user can see',
 style: const TextStyle(fontSize: 12)),
