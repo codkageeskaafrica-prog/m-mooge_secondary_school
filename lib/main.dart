@@ -22707,12 +22707,16 @@ if (allowed.contains(AppPages.result))
 if (allowed.contains(AppPages.attendance))
 ('Exam attendance', Icons.fact_check,
 _StudentAttendanceBody(studentId: studentId)),
-// a student who is a class monitor takes the daily attendance here
-if (allowed.contains(AppPages.daily))
-('Daily attendance', Icons.how_to_reg, const DailyAttendanceBody()),
+// the student's own daily (regular) attendance, Shift A / Shift B
+('Daily attendance', Icons.how_to_reg,
+_StudentDailyBody(studentId: studentId)),
 // the student's own fees: monthly fee, payments and what is still due
 ('Finance', Icons.account_balance_wallet_outlined,
 _StudentFinanceBody(studentId: studentId)),
+// a student who is a class monitor takes the daily attendance of the class here
+if (allowed.contains(AppPages.daily))
+('Take attendance', Icons.edit_calendar_outlined,
+const DailyAttendanceBody()),
 ];
 final header = Padding(
 padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -22966,6 +22970,219 @@ subtitle: Text(
 ],
 );
 },
+);
+},
+);
+}
+}
+
+/// One daily (regular) register line of a student.
+class _DailyEntry {
+final String date, session, mark, reason;
+const _DailyEntry(this.date, this.session, this.mark, this.reason);
+bool get absent => mark == 'a';
+bool get leave => mark == 'l';
+bool get present => !absent && !leave;
+String get shift => session == 'pm' ? 'Shift B' : 'Shift A';
+}
+
+/// Daily attendance of ONE student (read only): rate, counts and the history of
+/// every register (Shift A / Shift B). Reads dailyAttendance/{...}.marks.
+class _StudentDailyBody extends StatefulWidget {
+final String studentId;
+const _StudentDailyBody({required this.studentId});
+
+@override
+State<_StudentDailyBody> createState() => _StudentDailyBodyState();
+}
+
+class _StudentDailyBodyState extends State<_StudentDailyBody> {
+late Future<List<_DailyEntry>> _future = _load();
+String _filter = 'all'; // all | present | absent | leave
+
+Future<List<_DailyEntry>> _load() async {
+final col = FirebaseFirestore.instance.yearCol('dailyAttendance');
+String? twin;
+try {
+twin = (await ResultService().twinMap())[widget.studentId];
+} catch (_) {}
+Future<List<_DailyEntry>> one(String sid) async {
+final q = await col
+    .where(FieldPath(['marks', sid]), whereIn: ['p', 'a', 'l', 'e'])
+    .get();
+return [
+for (final d in q.docs)
+_DailyEntry(
+'${d.data()['date'] ?? ''}',
+'${d.data()['session'] ?? ''}',
+'${(d.data()['marks'] as Map?)?[sid] ?? ''}',
+attendanceReasonText((d.data()['reasons'] as Map?)?[sid]),
+),
+];
+}
+
+final own = await one(widget.studentId);
+var other = <_DailyEntry>[];
+if (twin != null && twin != widget.studentId) {
+try {
+other = await one(twin);
+} catch (_) {}
+}
+final seen = <String>{for (final e in own) '${e.date}|${e.session}'};
+return [
+...own,
+for (final e in other)
+if (seen.add('${e.date}|${e.session}')) e,
+]..sort((a, b) {
+final c = b.date.compareTo(a.date);
+return c != 0 ? c : a.session.compareTo(b.session);
+});
+}
+
+Widget _pill(String t, Color c) => Container(
+padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+decoration: BoxDecoration(
+color: c.withAlpha(28),
+borderRadius: BorderRadius.circular(10),
+border: Border.all(color: c.withAlpha(140))),
+child: Text(t,
+style:
+TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: c)),
+);
+
+@override
+Widget build(BuildContext context) {
+return FutureBuilder<List<_DailyEntry>>(
+future: _future,
+builder: (context, snap) {
+if (snap.hasError) {
+return Center(
+child: Padding(
+padding: const EdgeInsets.all(24),
+child: Text('Could not load daily attendance: ${snap.error}',
+textAlign: TextAlign.center)));
+}
+if (!snap.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final all = snap.data!;
+if (all.isEmpty) {
+return const Center(
+child: Padding(
+padding: EdgeInsets.all(24),
+child: Text('No daily attendance has been recorded yet.',
+textAlign: TextAlign.center)));
+}
+final pr = all.where((e) => e.present).length;
+final ab = all.where((e) => e.absent).length;
+final lv = all.where((e) => e.leave).length;
+final counted = pr + ab; // leave is not counted in the rate
+final rate = counted == 0 ? 0 : (pr * 100 / counted).round();
+final rateColor = rate >= 85 ? kGreen : (rate >= 70 ? Colors.orange : kRed);
+final shown = [
+for (final e in all)
+if (_filter == 'all' ||
+(_filter == 'present' && e.present) ||
+(_filter == 'absent' && e.absent) ||
+(_filter == 'leave' && e.leave))
+e
+];
+final children = <Widget>[];
+String month = '';
+for (final e in shown) {
+final d = DateTime.tryParse(e.date);
+final mLabel = d == null ? '' : DateFormat('MMMM yyyy').format(d);
+if (mLabel != month) {
+month = mLabel;
+children.add(Padding(
+padding: const EdgeInsets.fromLTRB(4, 14, 4, 4),
+child: Text(mLabel,
+style: const TextStyle(
+fontSize: 13,
+fontWeight: FontWeight.w700,
+color: Colors.black54)),
+));
+}
+final (icon, color, label) = e.absent
+? (Icons.cancel, kRed, 'Absent')
+    : e.leave
+? (Icons.event_busy, Colors.orange, 'Leave')
+    : (Icons.check_circle, kGreen, 'Present');
+children.add(ListTile(
+dense: true,
+contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+leading: Icon(icon, color: color, size: 26),
+title: Text(
+d == null ? e.date : DateFormat('EEE, MMM d, y').format(d),
+style: const TextStyle(fontWeight: FontWeight.w600)),
+subtitle: Text(
+e.shift + (e.reason.isEmpty ? '' : ' · ${e.reason}'),
+style: const TextStyle(fontSize: 12)),
+trailing: Text(label,
+style: TextStyle(
+fontSize: 12, fontWeight: FontWeight.w700, color: color)),
+));
+}
+if (shown.isEmpty) {
+children.add(const Padding(
+padding: EdgeInsets.all(24),
+child: Center(child: Text('Nothing for this filter.'))));
+}
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 12, 12, 28),
+children: [
+Card(
+margin: EdgeInsets.zero,
+child: Padding(
+padding: const EdgeInsets.all(16),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Row(children: [
+const Expanded(
+child: Text('Daily attendance rate',
+style: TextStyle(
+fontSize: 15, fontWeight: FontWeight.w700))),
+Text('$rate%',
+style: TextStyle(
+fontSize: 24,
+fontWeight: FontWeight.w800,
+color: rateColor)),
+]),
+const SizedBox(height: 10),
+ClipRRect(
+borderRadius: BorderRadius.circular(5),
+child: LinearProgressIndicator(
+value: counted == 0 ? 0 : pr / counted,
+minHeight: 9,
+backgroundColor: kRed.withAlpha(60),
+color: kGreen,
+),
+),
+const SizedBox(height: 12),
+Wrap(spacing: 8, runSpacing: 8, children: [
+_pill('Present: $pr', kGreen),
+_pill('Absent: $ab', kRed),
+if (lv > 0) _pill('Leave: $lv', Colors.orange),
+_pill('Registers: ${all.length}', Colors.blueGrey),
+]),
+]),
+),
+),
+const SizedBox(height: 12),
+Wrap(spacing: 8, children: [
+for (final f in const [
+('all', 'All'),
+('present', 'Present'),
+('absent', 'Absent'),
+('leave', 'Leave'),
+])
+ChoiceChip(
+label: Text(f.$2),
+selected: _filter == f.$1,
+onSelected: (_) => setState(() => _filter = f.$1),
+),
+]),
+...children,
+],
 );
 },
 );
@@ -24305,6 +24522,9 @@ bool _admin = false;
 /// True when the signed-in user may open the Discipline page: the
 /// Discipline tab is then shown here too.
 bool _canDiscipline = false;
+/// True when the signed-in user may open the Finance page: the Finance tab
+/// is then shown here too.
+bool _canFinance = false;
 StreamSubscription<UserProfile>? _meSub;
 String _filter = 'all'; // all | present | absent | late
 String? _twin; // the same student's record in the class <-> section twin
@@ -24320,6 +24540,8 @@ setState(() {
 _admin = p.fullAccess;
 _canDiscipline = p.effectiveAccess(appSettings.value)
     .contains(AppPages.discipline);
+_canFinance = p.fullAccess ||
+p.effectiveAccess(appSettings.value).contains(AppPages.finance);
 });
 }
 }, onError: (_) {});
@@ -24666,6 +24888,8 @@ color: Colors.white,
 borderRadius: BorderRadius.circular(14),
 border: Border.all(color: _line)),
 child: TabBar(
+isScrollable: true,
+tabAlignment: TabAlignment.center,
 dividerColor: Colors.transparent,
 indicatorSize: TabBarIndicatorSize.tab,
 indicatorPadding: const EdgeInsets.all(4),
@@ -24676,7 +24900,10 @@ unselectedLabelColor: Colors.black54,
 tabs: [
 tab(Icons.badge_outlined, 'Overview'),
 tab(Icons.emoji_events_outlined, 'Results'),
-tab(Icons.fact_check_outlined, 'Attendance'),
+tab(Icons.fact_check_outlined, 'Exam attendance'),
+tab(Icons.how_to_reg_outlined, 'Daily attendance'),
+if (_canFinance)
+tab(Icons.account_balance_wallet_outlined, 'Finance'),
 if (_canDiscipline) tab(Icons.gavel_outlined, 'Discipline'),
 ],
 ),
@@ -26506,7 +26733,7 @@ crossAxisAlignment: CrossAxisAlignment.start, children: children),
 Widget build(BuildContext context) {
 final cs = Theme.of(context).colorScheme;
 return DefaultTabController(
-length: _canDiscipline ? 4 : 3,
+length: 4 + (_canFinance ? 1 : 0) + (_canDiscipline ? 1 : 0),
 child: Scaffold(
 appBar: AppBar(title: const Text('Student details'), actions: [
 IconButton(
@@ -26532,6 +26759,9 @@ child: TabBarView(children: [
 _overview(),
 _resultsTab(),
 _attendanceTab(),
+_StudentDailyBody(studentId: widget.student.id),
+if (_canFinance)
+_StudentFinanceBody(studentId: widget.student.id),
 if (_canDiscipline) _disciplineTab(),
 ]),
 ),
