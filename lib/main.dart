@@ -22976,6 +22976,249 @@ subtitle: Text(
 }
 }
 
+/// Who the printed daily attendance report is for.
+class _DailyPrintInfo {
+final String name, studentNo, className, form;
+const _DailyPrintInfo(
+{required this.name,
+required this.studentNo,
+required this.className,
+required this.form});
+}
+
+/// Daily attendance report of one student (A4): details, totals and one line
+/// for every register, oldest first.
+Future<Uint8List> _buildDailyAttendancePdf(
+_DailyPrintInfo who, String year, List<_DailyEntry> entries) async {
+// The built-in PDF font is Latin-1 only.
+String safe(String t) => String.fromCharCodes([
+for (final r in t.runes)
+r == 0x2018 || r == 0x2019
+? 0x27
+    : r == 0x2013 || r == 0x2014
+? 0x2D
+    : r > 255
+? 0x3F
+    : r
+]);
+const navy = PdfColor.fromInt(0xFF1F4E79);
+const zebra = PdfColor.fromInt(0xFFEEF3F9);
+const line = PdfColor.fromInt(0xFFB8C4D4);
+
+final rows = [...entries]..sort((a, b) {
+final c = a.date.compareTo(b.date);
+return c != 0 ? c : a.session.compareTo(b.session);
+});
+final pr = rows.where((e) => e.present).length;
+final ab = rows.where((e) => e.absent).length;
+final lv = rows.where((e) => e.leave).length;
+final counted = pr + ab;
+final rate = counted == 0 ? 0 : (pr * 100 / counted).round();
+
+final logoBytes = schoolLogo.value.bytes;
+final logoImg = logoBytes == null ? null : pw.MemoryImage(logoBytes);
+final wmBg = pdfWatermark(LogoPlace.result);
+
+pw.Widget info(String label, String value) => pw.Container(
+padding: const pw.EdgeInsets.symmetric(vertical: 4),
+decoration: const pw.BoxDecoration(
+border: pw.Border(bottom: pw.BorderSide(color: line, width: 0.6))),
+child: pw.Row(children: [
+pw.SizedBox(
+width: 84,
+child: pw.Text(safe(label),
+style: const pw.TextStyle(
+fontSize: 9.5, color: PdfColors.grey700))),
+pw.Expanded(
+child: pw.Text(safe(value),
+style: pw.TextStyle(
+fontSize: 11,
+fontWeight: pw.FontWeight.bold,
+color: navy))),
+]),
+);
+
+pw.Widget box(String value, String label, PdfColor color) => pw.Expanded(
+child: pw.Container(
+margin: const pw.EdgeInsets.symmetric(horizontal: 3),
+padding: const pw.EdgeInsets.symmetric(vertical: 8),
+alignment: pw.Alignment.center,
+decoration: pw.BoxDecoration(
+borderRadius: pw.BorderRadius.circular(5),
+border: pw.Border.all(color: color, width: 1.2)),
+child: pw.Column(children: [
+pw.Text(safe(value),
+style: pw.TextStyle(
+fontSize: 15,
+fontWeight: pw.FontWeight.bold,
+color: color)),
+pw.SizedBox(height: 2),
+pw.Text(safe(label),
+style:
+const pw.TextStyle(fontSize: 8, color: PdfColors.grey700)),
+]),
+),
+);
+
+pw.Widget cell(String t,
+{bool bold = false, PdfColor? color, bool header = false}) =>
+pw.Padding(
+padding: const pw.EdgeInsets.symmetric(vertical: 5, horizontal: 6),
+child: pw.Text(safe(t),
+style: pw.TextStyle(
+fontSize: header ? 9.5 : 10,
+color: header ? PdfColors.white : color,
+fontWeight: bold || header
+? pw.FontWeight.bold
+    : pw.FontWeight.normal)),
+);
+
+final dayFmt = DateFormat('EEE');
+final doc = pw.Document();
+doc.addPage(pw.MultiPage(
+pageTheme: pw.PageTheme(
+pageFormat: PdfPageFormat.a4,
+margin: const pw.EdgeInsets.fromLTRB(36, 34, 36, 34),
+buildBackground: (ctx) => pw.FullPage(
+ignoreMargins: true,
+child: pw.Stack(children: [
+if (wmBg != null) wmBg(ctx),
+pw.Padding(
+padding: const pw.EdgeInsets.all(16),
+child: pw.Container(
+decoration: pw.BoxDecoration(
+border: pw.Border.all(color: navy, width: 1.6))),
+),
+]),
+),
+),
+footer: (ctx) => pw.Align(
+alignment: pw.Alignment.centerRight,
+child: pw.Text('Page ${ctx.pageNumber} / ${ctx.pagesCount}',
+style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+),
+build: (ctx) => [
+pw.Container(
+width: double.infinity,
+padding: const pw.EdgeInsets.symmetric(vertical: 9, horizontal: 10),
+color: navy,
+child: pw.Stack(alignment: pw.Alignment.center, children: [
+if (logoImg != null)
+pw.Align(
+alignment: pw.Alignment.centerLeft,
+child: pw.Container(
+padding: const pw.EdgeInsets.all(2),
+decoration: pw.BoxDecoration(
+color: PdfColors.white,
+borderRadius: pw.BorderRadius.circular(4)),
+child: pw.Image(logoImg, height: 52, fit: pw.BoxFit.contain),
+),
+),
+pw.Column(children: [
+pw.Text('DAILY ATTENDANCE REPORT',
+style: pw.TextStyle(
+fontSize: 16,
+letterSpacing: 2,
+fontWeight: pw.FontWeight.bold,
+color: PdfColors.white)),
+if (year.isNotEmpty) ...[
+pw.SizedBox(height: 2),
+pw.Text(safe(year),
+style: const pw.TextStyle(
+fontSize: 10.5, color: PdfColors.white)),
+],
+]),
+]),
+),
+pw.SizedBox(height: 12),
+pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+pw.Expanded(
+child: pw.Column(children: [
+info('Student name', who.name),
+info('Student ID', who.studentNo.isEmpty ? '-' : who.studentNo),
+])),
+pw.SizedBox(width: 14),
+pw.Expanded(
+child: pw.Column(children: [
+info('Class', who.className),
+info('Form', who.form),
+])),
+]),
+pw.SizedBox(height: 12),
+pw.Row(children: [
+box('$rate%', 'ATTENDANCE RATE',
+rate >= 85 ? PdfColors.green800 : (rate >= 70 ? PdfColors.orange800 : PdfColors.red800)),
+box('$pr', 'PRESENT', PdfColors.green800),
+box('$ab', 'ABSENT', PdfColors.red800),
+box('$lv', 'LEAVE', PdfColors.orange800),
+box('${rows.length}', 'REGISTERS', navy),
+]),
+pw.SizedBox(height: 14),
+if (rows.isEmpty)
+pw.Text('No daily attendance has been recorded for this student.',
+style: const pw.TextStyle(fontSize: 10.5))
+else
+pw.Table(
+border: const pw.TableBorder(
+bottom: pw.BorderSide(color: line, width: 0.6),
+horizontalInside: pw.BorderSide(color: line, width: 0.3)),
+columnWidths: {
+0: const pw.FixedColumnWidth(26),
+1: const pw.FlexColumnWidth(3.2),
+2: const pw.FlexColumnWidth(1.6),
+3: const pw.FlexColumnWidth(1.6),
+4: const pw.FlexColumnWidth(3.4),
+},
+children: [
+pw.TableRow(
+decoration: const pw.BoxDecoration(color: navy),
+children: [
+cell('#', header: true),
+cell('Date', header: true),
+cell('Shift', header: true),
+cell('Status', header: true),
+cell('Reason', header: true),
+],
+),
+for (var i = 0; i < rows.length; i++)
+pw.TableRow(
+decoration:
+pw.BoxDecoration(color: i.isOdd ? zebra : PdfColors.white),
+children: [
+cell('${i + 1}', color: PdfColors.grey700),
+cell(() {
+final d = DateTime.tryParse(rows[i].date);
+return d == null
+? rows[i].date
+    : '${dayFmt.format(d)}, ${DateFormat('dd MMM yyyy').format(d)}';
+}()),
+cell(rows[i].shift),
+cell(
+rows[i].absent
+? 'Absent'
+    : rows[i].leave
+? 'Leave'
+    : 'Present',
+bold: true,
+color: rows[i].absent
+? PdfColors.red800
+    : rows[i].leave
+? PdfColors.orange800
+    : PdfColors.green800),
+cell(rows[i].reason.isEmpty ? '-' : rows[i].reason),
+],
+),
+],
+),
+pw.SizedBox(height: 10),
+pw.Text(
+'Leave days are not counted in the attendance rate.   Issued: ${DateFormat('dd-MM-yyyy').format(DateTime.now())}',
+style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+],
+));
+return doc.save();
+}
+
 /// One daily (regular) register line of a student.
 class _DailyEntry {
 final String date, session, mark, reason;
@@ -22990,7 +23233,10 @@ String get shift => session == 'pm' ? 'Shift B' : 'Shift A';
 /// every register (Shift A / Shift B). Reads dailyAttendance/{...}.marks.
 class _StudentDailyBody extends StatefulWidget {
 final String studentId;
-const _StudentDailyBody({required this.studentId});
+
+/// Set only where the person may print the report (the administrator).
+final _DailyPrintInfo? printInfo;
+const _StudentDailyBody({required this.studentId, this.printInfo});
 
 @override
 State<_StudentDailyBody> createState() => _StudentDailyBodyState();
@@ -22999,6 +23245,31 @@ State<_StudentDailyBody> createState() => _StudentDailyBodyState();
 class _StudentDailyBodyState extends State<_StudentDailyBody> {
 late Future<List<_DailyEntry>> _future = _load();
 String _filter = 'all'; // all | present | absent | leave
+bool _printing = false;
+
+Future<void> _print(List<_DailyEntry> all) async {
+final who = widget.printInfo;
+if (who == null) return;
+final messenger = ScaffoldMessenger.of(context);
+setState(() => _printing = true);
+try {
+var year = '';
+try {
+year = (await ExamService().getHeading()).academicYear;
+} catch (_) {}
+final bytes = await _buildDailyAttendancePdf(who, year, all);
+if (mounted) setState(() => _printing = false);
+await Printing.layoutPdf(
+name: 'Daily attendance - ${who.name}',
+onLayout: (_) async => bytes,
+);
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not create the report: $e')));
+} finally {
+if (mounted) setState(() => _printing = false);
+}
+}
 
 Future<List<_DailyEntry>> _load() async {
 final col = FirebaseFirestore.instance.yearCol('dailyAttendance');
@@ -23164,6 +23435,23 @@ _pill('Absent: $ab', kRed),
 if (lv > 0) _pill('Leave: $lv', Colors.orange),
 _pill('Registers: ${all.length}', Colors.blueGrey),
 ]),
+if (widget.printInfo != null) ...[
+const SizedBox(height: 12),
+Align(
+alignment: Alignment.centerRight,
+child: FilledButton.tonalIcon(
+onPressed: _printing ? null : () => _print(all),
+icon: _printing
+? const SizedBox(
+width: 16,
+height: 16,
+child:
+CircularProgressIndicator(strokeWidth: 2))
+    : const Icon(Icons.print_outlined, size: 18),
+label: const Text('Print report'),
+),
+),
+],
 ]),
 ),
 ),
@@ -26759,7 +27047,16 @@ child: TabBarView(children: [
 _overview(),
 _resultsTab(),
 _attendanceTab(),
-_StudentDailyBody(studentId: widget.student.id),
+_StudentDailyBody(
+studentId: widget.student.id,
+printInfo: _admin
+? _DailyPrintInfo(
+name: widget.student.name,
+studentNo: widget.student.studentNo,
+className: widget.section.fullName,
+form: widget.section.form)
+    : null,
+),
 if (_canFinance)
 _StudentFinanceBody(studentId: widget.student.id),
 if (_canDiscipline) _disciplineTab(),
