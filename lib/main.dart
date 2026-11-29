@@ -53,7 +53,17 @@ class ExamRecord {
   final String marks; // optional override of the general marks
   final String allowedTime; // optional override of the general time
 
+  /// More files uploaded for the same exam (the first file is [fileName]).
+  /// Each: {key, fileName, size}. Stored in files/{examId}~{key}.
+  final List<Map<String, dynamic>> extras;
+
+  /// Whether the first file is visible to teachers (the administrator's
+  /// checkbox). Files saved before this existed stay visible.
+  final bool fileVisible;
+
   const ExamRecord({
+    this.extras = const [],
+    this.fileVisible = true,
     required this.subject,
     required this.form,
     this.received = false,
@@ -105,6 +115,11 @@ class ExamRecord {
     teacherId: m['teacherId'] ?? '',
     marks: m['marks'] ?? '',
     allowedTime: m['allowedTime'] ?? '',
+    fileVisible: m['fileVisible'] != false,
+    extras: [
+      for (final e in (m['extraFiles'] as List? ?? const []))
+        if (e is Map) Map<String, dynamic>.from(e),
+    ],
   );
 }
 
@@ -2899,7 +2914,11 @@ class ExamService {
 
     onStatus?.call('Saving $kb KB...');
     final id = ExamRecord.idFor(current.subject, current.form);
-    await _files.doc(id).set({
+    // The exam already has a file: keep it and ADD this one beside it.
+    final addExtra = current.received && current.hasFile;
+    final newKey = DateTime.now().millisecondsSinceEpoch.toString();
+    final curExtras = addExtra ? (await _fresh(current)).extras : const [];
+    await _files.doc(addExtra ? '$id~$newKey' : id).set({
       'fileName': fileName,
       'contentType': isDocx ? _docxMime : 'application/pdf',
       'dataBase64': base64Encode(stamped),
@@ -2917,9 +2936,14 @@ class ExamService {
       'subject': current.subject,
       'form': current.form,
       'status': 'received',
-      'receivedAt': FieldValue.serverTimestamp(),
+      if (!addExtra) 'receivedAt': FieldValue.serverTimestamp(),
       'hasFile': true,
-      'fileName': fileName,
+      if (!addExtra) 'fileName': fileName,
+      if (addExtra)
+        'extraFiles': [
+          ...curExtras,
+          {'key': newKey, 'fileName': fileName, 'size': stamped.length},
+        ],
       'footer': footer,
       'teacherName': teacher,
       'teacherId': teacherId,
@@ -2953,9 +2977,16 @@ class ExamService {
       .replaceAll('&apos;', "'")
       .replaceAll('&amp;', '&');
 
+  /// Document id in `files` of one file of an exam: '' = the first file,
+  /// otherwise one of the additional files.
+  String _fileId(ExamRecord r, String key) {
+    final id = ExamRecord.idFor(r.subject, r.form);
+    return key.isEmpty ? id : '$id~$key';
+  }
+
   /// Loads the stored .docx of a received exam (throws for PDF / missing).
-  Future<Uint8List> loadStoredDocx(ExamRecord r) async {
-    final snap = await _files.doc(ExamRecord.idFor(r.subject, r.form)).get();
+  Future<Uint8List> loadStoredDocx(ExamRecord r, {String key = ''}) async {
+    final snap = await _files.doc(_fileId(r, key)).get();
     final d = snap.data();
     if (d == null || d['dataBase64'] == null) {
       throw Exception('The file was not found.');
@@ -3433,12 +3464,13 @@ class ExamService {
   }
 
   /// Saves an edited .docx over the stored one (status stays Received).
-  Future<void> saveEditedDocx(ExamRecord r, Uint8List edited) async {
+  Future<void> saveEditedDocx(ExamRecord r, Uint8List edited,
+      {String key = ''}) async {
     if (edited.length > maxFileBytes) {
       throw Exception(
           'File is too large (${(edited.length / 1024).round()} KB). The limit is 700 KB.');
     }
-    await _files.doc(ExamRecord.idFor(r.subject, r.form)).set({
+    await _files.doc(_fileId(r, key)).set({
       'dataBase64': base64Encode(edited),
       'size': edited.length,
       'updatedBy': FirebaseAuth.instance.currentUser?.uid,
@@ -3450,8 +3482,8 @@ class ExamService {
   }
 
   /// Downloads the stored file to the user's device.
-  Future<void> openFile(ExamRecord r) async {
-    final snap = await _files.doc(ExamRecord.idFor(r.subject, r.form)).get();
+  Future<void> openFile(ExamRecord r, {String key = ''}) async {
+    final snap = await _files.doc(_fileId(r, key)).get();
     final d = snap.data();
     if (d == null || d['dataBase64'] == null) {
       throw Exception('The file was not found.');
@@ -3463,7 +3495,11 @@ class ExamService {
     String clean(String v) =>
         v.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '').replaceAll(RegExp(r'\s+'), '_');
     final monthYear = DateFormat('MMMM-yyyy').format(DateTime.now());
-    final downloadName = '${clean(r.form)}-${clean(r.subject)}-$monthYear$ext';
+    final n = key.isEmpty
+        ? 0
+        : r.extras.indexWhere((e) => e['key'] == key) + 2;
+    final downloadName = '${clean(r.form)}-${clean(r.subject)}-$monthYear'
+        '${n > 1 ? '-$n' : ''}$ext';
     _downloadInBrowser(
       base64Decode(d['dataBase64'] as String),
       downloadName,
@@ -3473,8 +3509,8 @@ class ExamService {
 
   /// Sends the uploaded exam straight to the printer (PDF files). A Word file
   /// cannot be printed from the app: it must be downloaded.
-  Future<void> printFile(ExamRecord r) async {
-    final snap = await _files.doc(ExamRecord.idFor(r.subject, r.form)).get();
+  Future<void> printFile(ExamRecord r, {String key = ''}) async {
+    final snap = await _files.doc(_fileId(r, key)).get();
     final d = snap.data();
     if (d == null || d['dataBase64'] == null) {
       throw Exception('The file was not found.');
@@ -3527,15 +3563,38 @@ class ExamService {
     for (var i = 0; i < received.length; i++) {
       final r = received[i];
       final d = docs[i].data();
-      if (d == null || d['dataBase64'] == null) continue;
-      final stored = (d['fileName'] as String?) ?? 'exam.docx';
-      final dot = stored.lastIndexOf('.');
-      final ext = dot >= 0 ? stored.substring(dot) : '';
-      final bytes = base64Decode(d['dataBase64'] as String);
-      final path = '$year/${clean(r.subject)}/'
-          '${clean(r.form)}-${clean(r.subject)}-$monthYear$ext';
-      archive.addFile(zip.ArchiveFile(path, bytes.length, bytes));
-      count++;
+      final teacherView = teacherScope.value.restricted;
+      if (d != null && d['dataBase64'] != null && (!teacherView || r.fileVisible)) {
+        final stored = (d['fileName'] as String?) ?? 'exam.docx';
+        final dot = stored.lastIndexOf('.');
+        final ext = dot >= 0 ? stored.substring(dot) : '';
+        final bytes = base64Decode(d['dataBase64'] as String);
+        final path = '$year/${clean(r.subject)}/'
+            '${clean(r.form)}-${clean(r.subject)}-$monthYear$ext';
+        archive.addFile(zip.ArchiveFile(path, bytes.length, bytes));
+        count++;
+      }
+      // additional files of the same exam: ...-<Year>-2.ext, -3.ext ...
+      for (var k = 0; k < r.extras.length; k++) {
+        if (teacherView && r.extras[k]['visible'] == false) continue;
+        try {
+          final ed = (await _files
+              .doc(_fileId(r, '${r.extras[k]['key']}'))
+              .get())
+              .data();
+          if (ed == null || ed['dataBase64'] == null) continue;
+          final en = (ed['fileName'] as String?) ?? 'exam.pdf';
+          final edot = en.lastIndexOf('.');
+          final eext = edot >= 0 ? en.substring(edot) : '';
+          final eb = base64Decode(ed['dataBase64'] as String);
+          archive.addFile(zip.ArchiveFile(
+              '$year/${clean(r.subject)}/'
+                  '${clean(r.form)}-${clean(r.subject)}-$monthYear-${k + 2}$eext',
+              eb.length,
+              eb));
+          count++;
+        } catch (_) {}
+      }
     }
     if (count == 0) throw Exception('The uploaded files could not be read.');
     final out = zip.ZipEncoder().encode(archive);
@@ -3580,6 +3639,10 @@ class ExamService {
       final ext = dot >= 0 ? lower.substring(dot + 1) : '';
       if (ext != 'docx' && ext != 'pdf') {
         skipped.add('$base (only .docx and .pdf are accepted)');
+        continue;
+      }
+      if (RegExp(r'-\d{4}-\d+\.[a-z]+$').hasMatch(lower)) {
+        skipped.add('$base (additional file: add it from the exam dialog)');
         continue;
       }
 
@@ -3677,18 +3740,89 @@ class ExamService {
     return (saved: saved, failed: failed);
   }
 
-  /// Deletes the uploaded file and sets the cell back to Pending.
-  Future<void> markPending(ExamRecord r) async {
+  /// The exam record as it is now (the dialog's copy can be out of date).
+  Future<ExamRecord> _fresh(ExamRecord r) async {
     try {
-      await _files.doc(ExamRecord.idFor(r.subject, r.form)).delete();
+      final d = (await _col.doc(ExamRecord.idFor(r.subject, r.form)).get())
+          .data();
+      if (d != null) return ExamRecord.fromMap(d);
     } catch (_) {}
-    await _col.doc(ExamRecord.idFor(r.subject, r.form)).set({
+    return r;
+  }
+
+  /// Administrator's checkbox: may teachers see this file?
+  Future<void> setFileVisible(ExamRecord r, String key, bool visible) async {
+    final id = ExamRecord.idFor(r.subject, r.form);
+    if (key.isEmpty) {
+      await _col.doc(id).set({'fileVisible': visible}, SetOptions(merge: true));
+      return;
+    }
+    final cur = await _fresh(r);
+    await _col.doc(id).set({
+      'extraFiles': [
+        for (final e in cur.extras)
+          if ('${e['key']}' == key) {...e, 'visible': visible} else e
+      ],
+    }, SetOptions(merge: true));
+  }
+
+  /// Deletes ALL uploaded files and sets the cell back to Pending.
+  Future<void> markPending(ExamRecord r) async {
+    final id = ExamRecord.idFor(r.subject, r.form);
+    try {
+      await _files.doc(id).delete();
+    } catch (_) {}
+    for (final e in r.extras) {
+      try {
+        await _files.doc('$id~${e['key']}').delete();
+      } catch (_) {}
+    }
+    await _col.doc(id).set({
       ...ExamRecord.scopeFields,
       'status': 'pending',
       'receivedAt': FieldValue.delete(),
       'hasFile': FieldValue.delete(),
       'fileName': FieldValue.delete(),
+      'fileVisible': FieldValue.delete(),
+      'extraFiles': FieldValue.delete(),
     }, SetOptions(merge: true));
+  }
+
+  /// Deletes ONE file of the exam. The other files stay; when the first file
+  /// is deleted the next one takes its place. The last file deleted = Pending.
+  Future<void> deleteFile(ExamRecord r, String key) async {
+    r = await _fresh(r);
+    final id = ExamRecord.idFor(r.subject, r.form);
+    if (key.isNotEmpty) {
+      try {
+        await _files.doc('$id~$key').delete();
+      } catch (_) {}
+      await _col.doc(id).set({
+        'extraFiles': [
+          for (final e in r.extras)
+            if (e['key'] != key) e
+        ],
+      }, SetOptions(merge: true));
+      return;
+    }
+    final rest = [...r.extras];
+    while (rest.isNotEmpty) {
+      final next = rest.removeAt(0);
+      final snap = await _files.doc('$id~${next['key']}').get();
+      final data = snap.data();
+      if (data == null || data['dataBase64'] == null) continue; // broken entry
+      await _files.doc(id).set(data);
+      try {
+        await _files.doc('$id~${next['key']}').delete();
+      } catch (_) {}
+      await _col.doc(id).set({
+        'fileName': next['fileName'],
+        'fileVisible': next['visible'] != false,
+        'extraFiles': rest,
+      }, SetOptions(merge: true));
+      return;
+    }
+    await markPending(ExamRecord(subject: r.subject, form: r.form));
   }
 }
 
@@ -3742,6 +3876,28 @@ class _UploadDialogState extends State<UploadDialog> {
   /// Teacher accounts only choose the file; everything else is hidden.
   bool get _teacherOnly => teacherScope.value.restricted;
 
+  /// "Visible to teachers" ticks changed in this dialog (key -> value).
+  final Map<String, bool> _vis = {};
+
+  Future<void> _setVisible(String key, bool v) async {
+    final before = _vis[key];
+    setState(() => _vis[key] = v);
+    try {
+      await widget.service.setFileVisible(widget.record, key, v);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        if (before == null) {
+          _vis.remove(key);
+        } else {
+          _vis[key] = before;
+        }
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Could not change it: $e')));
+    }
+  }
+
   @override
   void dispose() {
     _footer.dispose();
@@ -3776,15 +3932,16 @@ class _UploadDialogState extends State<UploadDialog> {
     }
   }
 
-  /// Asks for confirmation, then deletes the uploaded file (cell goes back to Pending).
-  Future<void> _confirmDelete() async {
+  /// Asks for confirmation, then deletes ONE uploaded file. The other files
+  /// stay; the cell goes back to Pending only when no file is left.
+  Future<void> _confirmDelete(String key, String name) async {
+    final last = widget.record.extras.isEmpty;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Delete file?'),
-        content: Text(
-            'Delete "${widget.record.fileName ?? 'the uploaded file'}"? '
-                'This cannot be undone and the exam will be marked as Pending.'),
+        content: Text('Delete "$name"? This cannot be undone'
+            '${last ? ' and the exam will be marked as Pending.' : '.'}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -3798,7 +3955,7 @@ class _UploadDialogState extends State<UploadDialog> {
       ),
     );
     if (ok != true || !mounted) return;
-    await _run(() => widget.service.markPending(widget.record), 'File deleted');
+    await _run(() => widget.service.deleteFile(widget.record, key), 'File deleted');
   }
 
   /// Shows the finished document without saving anything.
@@ -3957,69 +4114,119 @@ class _UploadDialogState extends State<UploadDialog> {
         width: 420,
         child: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            if (r.received && r.fileName != null)
-              ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.description),
-                title: Text(r.fileName!, overflow: TextOverflow.ellipsis),
-                subtitle: const Text('Currently uploaded'),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (r.fileName?.toLowerCase().endsWith('.docx') == true)
-                      IconButton(
-                        icon: const Icon(Icons.edit),
-                        tooltip: 'Open and edit document',
-                        onPressed: _busy
-                            ? null
-                            : () => showDialog(
-                          context: context,
-                          barrierDismissible: false,
-                          builder: (_) => DocxTextEditorDialog(
-                              record: r, service: widget.service),
-                        ),
-                      ),
-                    IconButton(
-                      icon: const Icon(Icons.print),
-                      tooltip: 'Print',
-                      onPressed: _busy
-                          ? null
-                          : () async {
-                        try {
-                          await widget.service.printFile(r);
-                        } catch (e) {
-                          if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                              content: Text(
-                                  '$e'.replaceFirst('Exception: ', ''))));
-                        }
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.download),
-                      tooltip: 'Download',
-                      onPressed: _busy
-                          ? null
-                          : () async {
-                        try {
-                          await widget.service.openFile(r);
-                        } catch (e) {
-                          if (!mounted) return;
-                          ScaffoldMessenger.of(context)
-                              .showSnackBar(SnackBar(content: Text('$e')));
-                        }
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.delete_outline),
-                      tooltip: 'Delete file',
-                      color: Theme.of(context).colorScheme.error,
-                      onPressed: _busy ? null : _confirmDelete,
-                    ),
-                  ],
+            if (r.received && r.fileName != null) ...[
+              if (r.extras.isNotEmpty && !_teacherOnly)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Uploaded (${1 + r.extras.length})',
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
                 ),
-              ),
+              for (final f in <({String key, String name, bool visible})>[
+                (key: '', name: r.fileName!, visible: _vis[''] ?? r.fileVisible),
+                for (final e in r.extras)
+                  (
+                  key: '${e['key']}',
+                  name: '${e['fileName'] ?? 'file'}',
+                  visible: _vis['${e['key']}'] ?? (e['visible'] != false)
+                  ),
+              ])
+                if (!_teacherOnly || f.visible)
+                  ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.description),
+                    title: Text(f.name, overflow: TextOverflow.ellipsis),
+                    subtitle: _teacherOnly
+                        ? Text(f.key.isEmpty && r.extras.isEmpty
+                        ? 'Currently uploaded'
+                        : 'Uploaded')
+                        : InkWell(
+                      onTap: _busy
+                          ? null
+                          : () => _setVisible(f.key, !f.visible),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        SizedBox(
+                          width: 28,
+                          height: 28,
+                          child: Checkbox(
+                            value: f.visible,
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                            MaterialTapTargetSize.shrinkWrap,
+                            onChanged: _busy
+                                ? null
+                                : (v) => _setVisible(f.key, v ?? true),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Flexible(
+                            child: Text('Visible to teachers',
+                                style: TextStyle(fontSize: 12))),
+                      ]),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (f.name.toLowerCase().endsWith('.docx'))
+                          IconButton(
+                            icon: const Icon(Icons.edit),
+                            tooltip: 'Open and edit document',
+                            onPressed: _busy
+                                ? null
+                                : () => showDialog(
+                              context: context,
+                              barrierDismissible: false,
+                              builder: (_) => DocxTextEditorDialog(
+                                  record: r,
+                                  service: widget.service,
+                                  fileKey: f.key),
+                            ),
+                          ),
+                        IconButton(
+                          icon: const Icon(Icons.print),
+                          tooltip: 'Print',
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                            try {
+                              await widget.service
+                                  .printFile(r, key: f.key);
+                            } catch (e) {
+                              if (!mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                      content: Text('$e'.replaceFirst(
+                                          'Exception: ', ''))));
+                            }
+                          },
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.download),
+                          tooltip: 'Download',
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                            try {
+                              await widget.service
+                                  .openFile(r, key: f.key);
+                            } catch (e) {
+                              if (!mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('$e')));
+                            }
+                          },
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          tooltip: 'Delete file',
+                          color: Theme.of(context).colorScheme.error,
+                          onPressed:
+                          _busy ? null : () => _confirmDelete(f.key, f.name),
+                        ),
+                      ],
+                    ),
+                  ),
+            ],
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -4029,7 +4236,7 @@ class _UploadDialogState extends State<UploadDialog> {
                     icon: const Icon(Icons.attach_file),
                     label: Text(
                       _file?.name ??
-                          (r.received ? 'Choose replacement file' : 'Choose file'),
+                          (r.received ? 'Add another file' : 'Choose file'),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -4045,7 +4252,8 @@ class _UploadDialogState extends State<UploadDialog> {
             const SizedBox(height: 6),
             const Text(
               'PDF files are uploaded exactly as they are (no letterhead, heading '
-                  'or footer is added) and can be printed from here. Word (.docx) '
+                  'or footer is added) and can be printed from here. Choosing '
+                  'another file keeps the files already uploaded. Word (.docx) '
                   'files and images get the school letterhead and the footer on '
                   'every page. Maximum 700 KB.',
               style: TextStyle(fontSize: 12, color: Colors.black54),
@@ -4507,8 +4715,14 @@ class _Row {
 class DocxTextEditorDialog extends StatefulWidget {
   final ExamRecord record;
   final ExamService service;
+
+  /// '' = the first file of the exam, otherwise an additional file.
+  final String fileKey;
   const DocxTextEditorDialog(
-      {super.key, required this.record, required this.service});
+      {super.key,
+        required this.record,
+        required this.service,
+        this.fileKey = ''});
 
   @override
   State<DocxTextEditorDialog> createState() => _DocxTextEditorDialogState();
@@ -4567,7 +4781,7 @@ class _DocxTextEditorDialogState extends State<DocxTextEditorDialog> {
 
   Future<void> _load() async {
     try {
-      final bytes = await widget.service.loadStoredDocx(widget.record);
+      final bytes = await widget.service.loadStoredDocx(widget.record, key: widget.fileKey);
       final paras = ExamService.docxParagraphs(bytes);
       if (!mounted) return;
       setState(() {
@@ -4796,7 +5010,7 @@ class _DocxTextEditorDialogState extends State<DocxTextEditorDialog> {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final out = ExamService.applyDocxParas(_docx!, edited);
-      await widget.service.saveEditedDocx(widget.record, out);
+      await widget.service.saveEditedDocx(widget.record, out, key: widget.fileKey);
       nav.pop(true);
       messenger.showSnackBar(const SnackBar(content: Text('Document updated')));
     } catch (e) {
