@@ -22705,11 +22705,14 @@ final tabs = <(String, IconData, Widget)>[
 if (allowed.contains(AppPages.result))
 ('Results', Icons.emoji_events, _StudentResultsBody(studentId: studentId)),
 if (allowed.contains(AppPages.attendance))
-('Attendance', Icons.fact_check,
+('Exam attendance', Icons.fact_check,
 _StudentAttendanceBody(studentId: studentId)),
 // a student who is a class monitor takes the daily attendance here
 if (allowed.contains(AppPages.daily))
 ('Daily attendance', Icons.how_to_reg, const DailyAttendanceBody()),
+// the student's own fees: monthly fee, payments and what is still due
+('Finance', Icons.account_balance_wallet_outlined,
+_StudentFinanceBody(studentId: studentId)),
 ];
 final header = Padding(
 padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -22735,13 +22738,236 @@ child: ConstrainedBox(
 constraints: const BoxConstraints(maxWidth: 760),
 child: Column(children: [
 header,
-TabBar(tabs: [
+TabBar(
+isScrollable: tabs.length > 3,
+tabAlignment:
+tabs.length > 3 ? TabAlignment.center : TabAlignment.fill,
+tabs: [
 for (final t in tabs) Tab(icon: Icon(t.$2), text: t.$1),
-]),
+],
+),
 Expanded(child: TabBarView(children: [for (final t in tabs) t.$3])),
 ]),
 ),
 ),
+);
+}
+}
+
+/// "Finance" tab of a student: the own monthly fee, every payment and what is
+/// still due. Reads the same `payments` records as the Finance page.
+class _StudentFinanceBody extends StatefulWidget {
+final String studentId;
+const _StudentFinanceBody({required this.studentId});
+
+@override
+State<_StudentFinanceBody> createState() => _StudentFinanceBodyState();
+}
+
+class _StudentFinanceBodyState extends State<_StudentFinanceBody> {
+late final Future<({double fee, Stream<List<_Pay>> stream})> _info = _load();
+
+Future<({double fee, Stream<List<_Pay>> stream})> _load() async {
+final fs = FirebaseFirestore.instance;
+var fee = 0.0;
+try {
+final st = await fs.yearCol('students').doc(widget.studentId).get();
+final sid = '${st.data()?['sectionId'] ?? ''}';
+if (sid.isNotEmpty) {
+final sec = await fs.yearCol('sections').doc(sid).get();
+if (sec.exists) {
+fee = appSettings.value.monthlyFees[SectionInfo.fromDoc(sec).form] ??
+0.0;
+}
+}
+} catch (_) {}
+final ids = <String>[widget.studentId];
+try {
+final t = (await ResultService().twinMap())[widget.studentId];
+if (t != null && t != widget.studentId) ids.add(t);
+} catch (_) {}
+final stream = fs
+    .yearCol('payments')
+    .where('studentId', whereIn: ids)
+    .snapshots()
+    .map((q) => [for (final d in q.docs) _Pay.fromDoc(d)]);
+return (fee: fee, stream: stream);
+}
+
+Widget _stat(String label, String value, Color color) => Expanded(
+child: Card(
+margin: const EdgeInsets.symmetric(horizontal: 3),
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+child: Column(children: [
+FittedBox(
+fit: BoxFit.scaleDown,
+child: Text(value,
+style: TextStyle(
+fontSize: 16, fontWeight: FontWeight.w800, color: color)),
+),
+const SizedBox(height: 2),
+Text(label,
+style: const TextStyle(fontSize: 11, color: Colors.black54)),
+]),
+),
+),
+);
+
+Widget _chip(String t, Color c) => Container(
+padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+decoration: BoxDecoration(
+color: c.withAlpha(30), borderRadius: BorderRadius.circular(10)),
+child: Text(t,
+style:
+TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c)),
+);
+
+@override
+Widget build(BuildContext context) {
+return FutureBuilder<({double fee, Stream<List<_Pay>> stream})>(
+future: _info,
+builder: (context, info) {
+if (!info.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final fee = info.data!.fee;
+return StreamBuilder<List<_Pay>>(
+stream: info.data!.stream,
+builder: (context, snap) {
+if (snap.hasError) {
+return Center(
+child: Padding(
+padding: const EdgeInsets.all(24),
+child: Text('Could not load your fees: ${snap.error}',
+textAlign: TextAlign.center)));
+}
+if (!snap.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final all = snap.data!;
+final now = DateTime.now();
+final curKey = DateFormat('yyyy-MM').format(now);
+final byMonth = <String, List<_Pay>>{};
+for (final p in all) {
+byMonth.putIfAbsent(p.month, () => []).add(p);
+}
+// months from the first one with a record up to this month
+final keys = byMonth.keys.where((k) => k.length == 7).toList()
+..sort();
+var y = now.year, m = now.month;
+if (keys.isNotEmpty) {
+y = int.tryParse(keys.first.substring(0, 4)) ?? now.year;
+m = int.tryParse(keys.first.substring(5, 7)) ?? now.month;
+}
+final months = <String>[];
+while (y * 12 + m <= now.year * 12 + now.month &&
+months.length < 120) {
+months.add('$y-${m.toString().padLeft(2, '0')}');
+m++;
+if (m > 12) {
+m = 1;
+y++;
+}
+}
+if (!months.contains(curKey)) months.add(curKey);
+double paidOf(String k) =>
+(byMonth[k] ?? const []).fold(0.0, (a, p) => a + p.amount);
+double discOf(String k) =>
+(byMonth[k] ?? const []).fold(0.0, (a, p) => a + p.discount);
+double dueOf(String k) {
+final d = fee - paidOf(k) - discOf(k);
+return fee > 0 && d > 0 ? d : 0.0;
+}
+
+final totalPaid = months.fold(0.0, (a, k) => a + paidOf(k));
+final totalDue = months.fold(0.0, (a, k) => a + dueOf(k));
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 14, 12, 24),
+children: [
+if (fee <= 0 && all.isEmpty)
+const Padding(
+padding: EdgeInsets.all(16),
+child: Text(
+'No monthly fee has been set for your class yet.',
+textAlign: TextAlign.center),
+),
+Row(children: [
+_stat('Monthly fee', _money(fee), Colors.black87),
+_stat('Total paid', _money(totalPaid), kGreen),
+_stat('Still due', _money(totalDue),
+totalDue > 0 ? kRed : kGreen),
+]),
+const SizedBox(height: 14),
+const Padding(
+padding: EdgeInsets.symmetric(horizontal: 4),
+child: Text('Payments by month',
+style:
+TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+),
+const SizedBox(height: 6),
+for (final k in months.reversed)
+Builder(builder: (context) {
+final paid = paidOf(k), disc = discOf(k), due = dueOf(k);
+final pays = [...(byMonth[k] ?? const <_Pay>[])]
+..sort((a, b) => b.date.compareTo(a.date));
+final label = DateFormat('MMMM yyyy').format(DateTime(
+int.parse(k.substring(0, 4)),
+int.parse(k.substring(5, 7))));
+final (txt, col) = fee <= 0 && paid <= 0 && disc <= 0
+? ('No fee', Colors.black45)
+    : due <= 0
+? ('Paid', kGreen)
+    : paid + disc > 0
+? ('Partial', Colors.orange)
+    : ('Unpaid', kRed);
+return Card(
+margin: const EdgeInsets.symmetric(vertical: 4),
+child: ExpansionTile(
+shape: const Border(),
+collapsedShape: const Border(),
+title: Text(label,
+style:
+const TextStyle(fontWeight: FontWeight.w700)),
+subtitle: Text(
+'Paid ${_money(paid)}'
+'${disc > 0 ? '  ·  Discount ${_money(disc)}' : ''}'
+'${due > 0 ? '  ·  Due ${_money(due)}' : ''}',
+style: const TextStyle(fontSize: 12)),
+trailing: _chip(txt, col),
+children: [
+if (pays.isEmpty)
+const Padding(
+padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Text('No payment for this month.',
+style: TextStyle(color: Colors.black54))),
+)
+else
+for (final p in pays)
+ListTile(
+dense: true,
+title: Text(
+p.amount > 0 || p.discount <= 0
+? _money(p.amount)
+    : 'Discount ${_money(p.discount)}',
+style: const TextStyle(
+fontWeight: FontWeight.w700)),
+subtitle: Text(
+'${p.date} · ${p.method}'
+'${p.amount > 0 && p.discount > 0 ? ' · discount ${_money(p.discount)}' : ''}'
+'${p.note.isEmpty ? '' : '\n${p.note}'}'),
+),
+],
+),
+);
+}),
+],
+);
+},
+);
+},
 );
 }
 }
