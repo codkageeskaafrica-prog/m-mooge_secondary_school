@@ -2827,51 +2827,7 @@ class ExamService {
       'allowedTime': allowedTime,
       'updatedBy': FirebaseAuth.instance.currentUser?.uid,
       'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true)).then((_) => _refreshStoredFooter(
-        subject, form,
-        footer.replaceAll('Teacher: ', '').replaceAll('Teacher:', '')));
-  }
-
-  /// The footer text is written INTO the Word file when it is uploaded. When
-  /// the teacher is chosen or changed later, the footer of the already stored
-  /// .docx is rewritten too (PDF files cannot be changed: upload them again).
-  Future<void> _refreshStoredFooter(
-      String subject, String form, String footer) async {
-    if (footer.trim().isEmpty) return;
-    try {
-      final ref = _files.doc(ExamRecord.idFor(subject, form));
-      final d = (await ref.get()).data();
-      if (d == null || d['dataBase64'] == null) return;
-      if (!((d['fileName'] as String?) ?? '').toLowerCase().endsWith('.docx')) {
-        return;
-      }
-      final files = <String, List<int>>{};
-      for (final f
-      in zip.ZipDecoder().decodeBytes(base64Decode(d['dataBase64'] as String)).files) {
-        if (f.isFile) files[f.name] = List<int>.from(f.content as List<int>);
-      }
-      final raw = files['word/footer_school.xml'];
-      if (raw == null) return;
-      final xml = utf8.decode(raw);
-      final re = RegExp(r'(<w:t xml:space="preserve">)[^<]*(\| Page </w:t>)');
-      if (!re.hasMatch(xml)) return;
-      final next = xml.replaceFirstMapped(
-          re, (m) => '${m[1]}${_xml(footer.trim())} ${m[2]}');
-      if (next == xml) return;
-      files['word/footer_school.xml'] = utf8.encode(next);
-      final out = zip.Archive();
-      files.forEach(
-              (n, b) => out.addFile(zip.ArchiveFile(n, b.length, b)));
-      final bytes = Uint8List.fromList(zip.ZipEncoder().encode(out)!);
-      await ref.set({
-        'dataBase64': base64Encode(bytes),
-        'size': bytes.length,
-        'updatedBy': FirebaseAuth.instance.currentUser?.uid,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      debugPrint('Footer of the stored file was not updated: $e');
-    }
+    }, SetOptions(merge: true));
   }
 
   /// Stamps the general letterhead + footer on the file, uploads it and
@@ -2891,11 +2847,6 @@ class ExamService {
     void Function(String status)? onStatus,
   }) async {
     footer = footer.replaceAll('Teacher: ', '').replaceAll('Teacher:', '');
-    if (footer.trim().isEmpty) {
-      throw Exception(
-          'Choose the teacher first: the footer (Subject | Form | Teacher) is '
-              'written into the file and is empty until a teacher is chosen.');
-    }
     final letterhead = await getLetterhead();
     if (letterhead == null) {
       throw Exception(
@@ -22571,13 +22522,9 @@ final sec = secById[s.sectionId]!;
 return Card(
 child: ListTile(
 onTap: () => _open(s, sec),
-leading: UserAvatar(
-uid: s.accountUid,
-name: s.name,
-fallback: CircleAvatar(
+leading: CircleAvatar(
 backgroundColor: cs.primaryContainer,
 child: Text('${i + 1}'),
-),
 ),
 title: Text(s.name),
 subtitle: Column(
@@ -25059,9 +25006,9 @@ final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
 final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
+// every subject of the school is listed; one without a mark shows "-"
 final subs = <String>[
-for (final s in ExamService.subjects)
-if (v.marks.containsKey(s) || v.cheatedSubs.contains(s)) s,
+...ExamService.subjects,
 for (final s in {...v.marks.keys, ...v.cheatedSubs})
 if (!ExamService.subjects.contains(s)) s,
 ];
@@ -25189,9 +25136,9 @@ final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
 final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final gs = g ?? 'F'; // grade used where an average exists
+// every subject of the school is listed; one without a mark shows "-"
 final subs = <String>[
-for (final s in ExamService.subjects)
-if (v.marks.containsKey(s) || v.cheatedSubs.contains(s)) s,
+...ExamService.subjects,
 for (final s in {...v.marks.keys, ...v.cheatedSubs})
 if (!ExamService.subjects.contains(s)) s,
 ];
@@ -41725,9 +41672,6 @@ final String name;
 final double radius;
 final Color? backgroundColor;
 final Color? foregroundColor;
-
-/// Shown instead of the first letter while there is no photo.
-final Widget? fallback;
 const UserAvatar({
 super.key,
 required this.uid,
@@ -41735,7 +41679,6 @@ required this.name,
 this.radius = 20,
 this.backgroundColor,
 this.foregroundColor,
-this.fallback,
 });
 
 static Widget _letter(String name, double radius, Color? bg, Color? fg) =>
@@ -41751,73 +41694,19 @@ fontSize: radius * 0.85, fontWeight: FontWeight.bold)),
 @override
 Widget build(BuildContext context) {
 if (uid.isEmpty) {
-return fallback ??
-_letter(name, radius, backgroundColor, foregroundColor);
+return _letter(name, radius, backgroundColor, foregroundColor);
 }
 return StreamBuilder<Uint8List?>(
 stream: ProfilePhotos.watch(uid),
 builder: (context, snap) {
 final bytes = snap.data;
 if (bytes == null) {
-return fallback ??
-_letter(name, radius, backgroundColor, foregroundColor);
+return _letter(name, radius, backgroundColor, foregroundColor);
 }
 return CircleAvatar(
 radius: radius,
 backgroundColor: backgroundColor,
 backgroundImage: MemoryImage(bytes),
-);
-},
-);
-}
-}
-
-/// Photo of a teacher / staff member in the Teachers & Staff list. The photo
-/// belongs to the person's login account, so the account is looked up once
-/// (same id, or the same email) and remembered. [fallback] (the coloured
-/// initials) is shown while there is no account or no photo.
-class TeacherPhoto extends StatelessWidget {
-final TeacherInfo teacher;
-final double size;
-final Widget fallback;
-const TeacherPhoto({
-super.key,
-required this.teacher,
-required this.fallback,
-this.size = 52,
-});
-
-static final Map<String, Future<String?>> _uids = {};
-
-Future<String?> _uid() => _uids.putIfAbsent(
-'${teacher.id}|${teacher.email.trim().toLowerCase()}',
-() => userUidOfTeacher(teacher.id).then<String?>((v) => v,
-onError: (_) => null),
-);
-
-@override
-Widget build(BuildContext context) {
-if (teacher.id.isEmpty) return fallback;
-return FutureBuilder<String?>(
-future: _uid(),
-builder: (context, a) {
-final uid = a.data;
-if (uid == null || uid.isEmpty) return fallback;
-return StreamBuilder<Uint8List?>(
-stream: ProfilePhotos.watch(uid),
-builder: (context, b) {
-final bytes = b.data;
-if (bytes == null) return fallback;
-return Container(
-width: size,
-height: size,
-decoration: BoxDecoration(
-shape: BoxShape.circle,
-image: DecorationImage(
-image: MemoryImage(bytes), fit: BoxFit.cover),
-),
-);
-},
 );
 },
 );
@@ -43270,9 +43159,7 @@ Expanded(
 child: Padding(
 padding: const EdgeInsets.fromLTRB(14, 14, 6, 14),
 child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-TeacherPhoto(
-teacher: t,
-fallback: Container(
+Container(
 width: 52,
 height: 52,
 alignment: Alignment.center,
@@ -43289,7 +43176,6 @@ style: const TextStyle(
 color: Colors.white,
 fontSize: 18,
 fontWeight: FontWeight.w800)),
-),
 ),
 const SizedBox(width: 14),
 Expanded(
