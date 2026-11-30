@@ -42201,6 +42201,57 @@ data['email'] = newEmail;
 if (_student) data['phone'] = digits;
 data.remove('pendingLogin');
 
+Future<void> linkStudent(WriteBatch batch, String uid) async {
+if (!_student || u.studentId.isEmpty) return;
+final sref = db.yearCol('students').doc(u.studentId);
+final sd = await sref.get();
+final oldPhone = u.phone.replaceAll(RegExp(r'\D'), '');
+final phones = <String>[
+digits,
+for (final e in ((sd.data()?['phones'] as List?) ?? const []))
+if ('$e' != digits && '$e' != oldPhone) '$e',
+];
+batch.update(sref, {
+'accountUid': uid,
+'phone': digits,
+'phones': phones,
+'username': digits,
+});
+}
+
+Future<void> syncTeacher() async {
+if (_student || oldEmail.isEmpty) return;
+try {
+final t = await db
+    .collection('teachers')
+    .where('email', isEqualTo: oldEmail.toLowerCase())
+    .get();
+for (final d in t.docs) {
+await d.reference.update({'email': newEmail});
+}
+} catch (_) {}
+}
+
+// 1) best way: change the identifier of the SAME Firebase account
+final r = await _inPlace(auth, u, oldEmail, newEmail, pw);
+if (r == 'ok') {
+final batch = db.batch();
+batch.set(
+oldRef,
+{'email': newEmail, if (_student) 'phone': digits},
+SetOptions(merge: true));
+await linkStudent(batch, u.uid);
+await batch.commit();
+await syncTeacher();
+if (mounted) {
+Navigator.pop(context,
+'Login changed in Firebase: ${_student ? digits : newEmail}');
+}
+return;
+}
+if (r.isNotEmpty) throw r;
+
+// 2) otherwise: a new account takes over (see the class comment)
 final retire = newEmail == oldEmail.toLowerCase();
 if (retire) {
 final ok = await _removeOld(auth, u, oldEmail);
@@ -42223,37 +42274,12 @@ throw e.message ?? e.code;
 final newUid = created!.uid;
 final batch = db.batch();
 batch.set(db.collection('users').doc(newUid), data);
-if (_student && u.studentId.isNotEmpty) {
-final sref = db.yearCol('students').doc(u.studentId);
-final sd = await sref.get();
-final oldPhone = u.phone.replaceAll(RegExp(r'\D'), '');
-final phones = <String>[
-digits,
-for (final e in ((sd.data()?['phones'] as List?) ?? const []))
-if ('$e' != digits && '$e' != oldPhone) '$e',
-];
-batch.update(sref, {
-'accountUid': newUid,
-'phone': digits,
-'phones': phones,
-'username': digits,
-});
-}
+await linkStudent(batch, newUid);
 await batch.commit();
 created = null; // everything is saved: keep the new account
 
 // staff record (Teachers tab) keeps the same e-mail as the login
-if (!_student && oldEmail.isNotEmpty) {
-try {
-final t = await db
-    .collection('teachers')
-    .where('email', isEqualTo: oldEmail.toLowerCase())
-    .get();
-for (final d in t.docs) {
-await d.reference.update({'email': newEmail});
-}
-} catch (_) {}
-}
+await syncTeacher();
 
 // retire the old login
 if (!retire) {
@@ -42286,6 +42312,74 @@ await auth?.signOut();
 } catch (_) {}
 if (mounted) _fail('$e');
 }
+}
+
+/// Changes the e-mail (and password) of the SAME account, so the real
+/// identifier in Firebase Authentication changes and the uid stays.
+/// Needs the person's current password (the default one) and works only
+/// while Firebase allows it. Returns 'ok', '' (not possible: use the
+/// new-login way) or an error text.
+static Future<String> _inPlace(FirebaseAuth auth, UserProfile u,
+String oldEmail, String newEmail, String pw) async {
+if (oldEmail.isEmpty) return '';
+final local = oldEmail.split('@').first;
+final tries = <String>{
+if (oldEmail.endsWith('@$kStudentEmailDomain')) local,
+if (u.phone.trim().isNotEmpty) u.phone.replaceAll(RegExp(r'\D'), ''),
+oldEmail.toLowerCase(),
+oldEmail,
+}.where((x) => x.length >= 6).toList();
+for (final p in tries) {
+User? user;
+try {
+final c = await auth.signInWithEmailAndPassword(
+email: oldEmail, password: p);
+user = c.user;
+} on FirebaseAuthException catch (e) {
+if (e.code == 'invalid-credential' ||
+e.code == 'wrong-password' ||
+e.code == 'invalid-login-credentials') {
+continue;
+}
+return '';
+}
+if (user == null) return '';
+try {
+final token = await user.getIdToken();
+final key = Firebase.app().options.apiKey;
+final res = await http
+    .post(
+Uri.parse(
+'https://identitytoolkit.googleapis.com/v1/accounts:update?key=$key'),
+headers: {'Content-Type': 'application/json'},
+body: jsonEncode({
+'idToken': token,
+'email': newEmail,
+'password': pw,
+'returnSecureToken': false,
+}),
+)
+    .timeout(const Duration(seconds: 30));
+try {
+await auth.signOut();
+} catch (_) {}
+if (res.statusCode == 200) return 'ok';
+var msg = '';
+try {
+msg = '${(jsonDecode(res.body) as Map)['error']?['message'] ?? ''}';
+} catch (_) {}
+if (msg.startsWith('EMAIL_EXISTS')) {
+return 'This login already belongs to another account.';
+}
+return '';
+} catch (_) {
+try {
+await auth.signOut();
+} catch (_) {}
+return '';
+}
+}
+return '';
 }
 
 /// Deletes the old login account using the default passwords.
@@ -42368,8 +42462,9 @@ onSubmitted: (_) => _busy ? null : _save(),
 const Padding(
 padding: EdgeInsets.only(top: 8),
 child: Text(
-'The role, pages and class settings stay the same. '
-'Older activity history stays under the old account.',
+'The identifier is changed in Firebase itself when the person has not '
+'changed the default password. Otherwise a new login takes '
+'over (role and pages are kept; old history stays under the old account).',
 style: TextStyle(fontSize: 12, color: Colors.black54)),
 ),
 if (_error != null)
