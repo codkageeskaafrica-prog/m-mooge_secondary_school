@@ -24000,7 +24000,6 @@ final cs = Theme.of(context).colorScheme;
 List<String> term(int from) => allExams.skip(from).take(2).toList();
 final t1 = term(0), t2 = term(2);
 final viewKeys = <String>[
-if (allExams.length > 1) 'all',
 for (final e in allExams) 'e:$e',
 if (t1.isNotEmpty) 't1',
 if (t2.isNotEmpty) 't2',
@@ -24015,7 +24014,7 @@ String viewLabel(String k) => k == 'all'
     : k == 'g'
 ? 'Grand total'
     : k.substring(2);
-var view = viewKeys.contains(_view) ? _view : 'all';
+final view = viewKeys.contains(_view) ? _view : viewKeys.first;
 List<String> exams;
 if (view == 't1') {
 exams = t1;
@@ -24026,9 +24025,12 @@ exams = allExams;
 } else if (view.startsWith('e:')) {
 exams = [view.substring(2)];
 } else {
-exams = allExams;
+exams = [allExams.first];
 }
 final sumMode = view == 't1' || view == 't2' || view == 'g';
+// Term / Grand total: ONE combined column, named after the exams it adds
+final combinedLabel = view == 'g' ? 'Grand total' : exams.join(' + ');
+final colExams = sumMode ? <String>[] : exams;
 final subs = <String>[
 for (final s in ExamService.subjects)
 if (exams.any((e) => data[e]!.marks.containsKey(s))) s,
@@ -24234,7 +24236,8 @@ Padding(
 padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
 child: LayoutBuilder(builder: (context, c) {
 const firstW = 120.0;
-final cols = exams.length + (multi ? 1 : 0);
+final lastCol = sumMode || multi;
+final cols = colExams.length + (lastCol ? 1 : 0);
 final colW = ((c.maxWidth - firstW) / cols).clamp(96.0, 220.0);
 final tableW = firstW + colW * cols;
 final fit = tableW <= c.maxWidth;
@@ -24262,11 +24265,11 @@ TableRow(
 decoration: BoxDecoration(color: cs.primary.withAlpha(28)),
 children: [
 label('Subject'),
-for (final e in exams)
+for (final e in colExams)
 cell(Text(e,
 textAlign: TextAlign.center, style: bold)),
-if (multi)
-cell(Text(sumMode ? 'Total' : 'Average',
+if (lastCol)
+cell(Text(sumMode ? combinedLabel : 'Average',
 style: bold)),
 ]),
 for (var r = 0; r < subs.length; r++)
@@ -24278,12 +24281,12 @@ color: r.isOdd
 ),
 children: [
 label(subs[r], strong: false),
-for (final e in exams)
+for (final e in colExams)
 cell(data[e]!.marks[subs[r]] == null
 ? Text('-',
 style: TextStyle(color: cs.onSurfaceVariant))
     : markPill(data[e]!.marks[subs[r]]!)),
-if (multi)
+if (lastCol)
 cell(subAvg(subs[r]) == null
 ? const Text('-')
     : sumMode
@@ -24305,9 +24308,9 @@ border: Border(
 top: BorderSide(color: cs.primary, width: 1.5))),
 children: [
 label('Total'),
-for (final e in exams)
+for (final e in colExams)
 cell(Text(_fmtMark(data[e]!.total), style: bold)),
-if (multi)
+if (lastCol)
 cell(sumMode
 ? Text(_fmtMark(totalSum), style: bold)
     : const SizedBox.shrink()),
@@ -24316,21 +24319,21 @@ TableRow(
 decoration: BoxDecoration(color: cs.primary.withAlpha(18)),
 children: [
 label('Average'),
-for (var i = 0; i < exams.length; i++)
+for (var i = 0; i < colExams.length; i++)
 cell(Column(mainAxisSize: MainAxisSize.min, children: [
 Text(f1(avgs[i]), style: bold),
 trend(i),
 ])),
-if (multi)
+if (lastCol)
 cell(Text(f1(overall), style: bold)),
 ]),
 TableRow(
 decoration: BoxDecoration(color: cs.primary.withAlpha(18)),
 children: [
 label('Grade'),
-for (var i = 0; i < exams.length; i++)
+for (var i = 0; i < colExams.length; i++)
 cell(gradeBadge(_gradeOf(avgs[i], max: _gradeMax(exams[i], _form), form: _form))),
-if (multi) cell(gradeBadge(overallG)),
+if (lastCol) cell(gradeBadge(overallG)),
 ]),
 ],
 ),
