@@ -13,6 +13,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http; // already used by `printing`
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:pdf/pdf.dart';
@@ -41800,9 +41801,15 @@ body: Center(child: CircularProgressIndicator()))
 // ======================= USERS & PERMISSIONS (Settings) =======================
 
 /// Administrator only: default access per role and the access of each user.
-/// "Change password" of another person (administrator), done inside the app.
+/// "Change password" of another person (administrator).
 ///
-/// A password can only be changed by the signed-in person, so the app signs
+/// 1) FIRST it asks the Cloud Function `adminSetPassword` (server, Firebase
+///    Admin rights) to set the new password: that works for every user,
+///    whatever their current password is.
+/// 2) If that function is not installed yet, it falls back to the in-app
+///    way below.
+///
+/// In-app way: a password can only be changed by the signed-in person, so the app signs
 /// in as that person on a second, separate Firebase app (the administrator
 /// stays signed in) and changes it there. For that it needs the CURRENT
 /// password: the default one (a teacher's e-mail / a student's phone number)
@@ -41862,16 +41869,79 @@ if (_pw.text != _pw2.text) {
 setState(() => _error = 'The two passwords are not the same.');
 return;
 }
-final u = widget.user;
-final email = u.email.trim();
-if (email.isEmpty) {
-setState(() => _error = 'This user has no login e-mail on record.');
-return;
-}
 setState(() {
 _busy = true;
 _error = null;
 });
+final server = await _viaServer();
+if (server == null) {
+if (mounted) Navigator.pop(context, 'Password changed for $_name.');
+return;
+}
+if (server.isNotEmpty) {
+if (!mounted) return;
+setState(() {
+_busy = false;
+_error = server;
+});
+return;
+}
+await _saveInApp(); // the server function is not installed: try in-app
+}
+
+/// Asks the server function to set the password.
+/// Returns null = done, '' = function not installed, else an error text.
+Future<String?> _viaServer() async {
+try {
+final me = FirebaseAuth.instance.currentUser;
+if (me == null) return 'Please sign in again.';
+final token = await me.getIdToken();
+final pid = Firebase.app().options.projectId;
+final res = await http
+    .post(
+Uri.parse('https://us-central1-$pid.cloudfunctions.net/adminSetPassword'),
+headers: {
+'Content-Type': 'application/json',
+'Authorization': 'Bearer $token',
+},
+body: jsonEncode({
+'data': {'uid': widget.user.uid, 'password': _pw.text}
+}),
+)
+    .timeout(const Duration(seconds: 30));
+if (res.statusCode == 404) return '';
+Map<String, dynamic> j;
+try {
+j = jsonDecode(res.body) as Map<String, dynamic>;
+} catch (_) {
+return res.statusCode == 200 ? null : 'Server error (${res.statusCode}).';
+}
+if (j['result'] != null) return null;
+final err = j['error'];
+if (err is Map) {
+final st = '${err['status']}';
+final msg = '${err['message'] ?? ''}';
+if (st == 'NOT_FOUND') return '';
+return msg.isEmpty ? st : msg;
+}
+return 'Unexpected answer from the server.';
+} on TimeoutException {
+return 'The server did not answer in time. Try again.';
+} catch (_) {
+return ''; // not reachable (function not installed yet)
+}
+}
+
+Future<void> _saveInApp() async {
+final u = widget.user;
+final email = u.email.trim();
+if (email.isEmpty) {
+setState(() {
+_busy = false;
+_error = 'This user has no login e-mail on record.';
+});
+return;
+}
 // passwords to try: the typed current one, then the default ones
 final local = email.split('@').first;
 final tries = <String>{
@@ -42042,6 +42112,294 @@ child: CircularProgressIndicator(strokeWidth: 2))
 }
 }
 
+/// Administrator: change the LOGIN (identifier + password) of another person
+/// without any server. A new login is created, the profile / role / access
+/// are moved to it, and the old login is deleted (or blocked when it cannot
+/// be deleted). Works on the free Spark plan.
+class _ChangeLoginDialog extends StatefulWidget {
+final UserProfile user;
+const _ChangeLoginDialog({required this.user});
+@override
+State<_ChangeLoginDialog> createState() => _ChangeLoginDialogState();
+}
+
+class _ChangeLoginDialogState extends State<_ChangeLoginDialog> {
+final _id = TextEditingController();
+final _pw = TextEditingController();
+bool _show = false, _busy = false;
+String? _error;
+
+bool get _student => widget.user.role == 'student';
+
+@override
+void initState() {
+super.initState();
+_id.text = _student ? widget.user.phone : widget.user.email;
+}
+
+@override
+void dispose() {
+_id.dispose();
+_pw.dispose();
+super.dispose();
+}
+
+void _fail(String m) => setState(() {
+_busy = false;
+_error = m;
+});
+
+Future<void> _save() async {
+final u = widget.user;
+final oldEmail = u.email.trim();
+String newEmail;
+String pw;
+String digits = '';
+if (_student) {
+digits = _id.text.replaceAll(RegExp(r'\D'), '');
+if (digits.length < 6) {
+_fail('Type the new phone number (at least 6 digits).');
+return;
+}
+newEmail = studentEmailFor(digits);
+pw = _pw.text.isEmpty ? digits : _pw.text;
+} else {
+newEmail = _id.text.trim().toLowerCase();
+if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(newEmail)) {
+_fail('Type a valid e-mail address.');
+return;
+}
+pw = _pw.text.isEmpty ? newEmail : _pw.text;
+}
+if (pw.length < 6) {
+_fail('The password needs at least 6 characters.');
+return;
+}
+final samePassword = _pw.text.isEmpty;
+if (newEmail == oldEmail.toLowerCase() && samePassword) {
+_fail('Nothing to change: type a new login or a new password.');
+return;
+}
+setState(() {
+_busy = true;
+_error = null;
+});
+FirebaseAuth? auth;
+User? created;
+try {
+auth = await _SetPasswordDialogState._secondAuth();
+// when only the password changes the login is created again with the
+// same identifier, so the old account has to go first
+final db = FirebaseFirestore.instance;
+final oldRef = db.collection('users').doc(u.uid);
+final old = await oldRef.get();
+final data = <String, dynamic>{
+...?old.data(),
+if (!old.exists) ...{'role': u.role, 'name': u.name},
+};
+data['email'] = newEmail;
+if (_student) data['phone'] = digits;
+data.remove('pendingLogin');
+
+final retire = newEmail == oldEmail.toLowerCase();
+if (retire) {
+final ok = await _removeOld(auth, u, oldEmail);
+if (!ok) {
+_fail('The old password of this account is not known, so the '
+'login e-mail cannot be reused. Type a different login.');
+return;
+}
+}
+try {
+final cred = await auth.createUserWithEmailAndPassword(
+email: newEmail, password: pw);
+created = cred.user;
+} on FirebaseAuthException catch (e) {
+if (e.code == 'email-already-in-use') {
+throw 'This login already belongs to another account.';
+}
+throw e.message ?? e.code;
+}
+final newUid = created!.uid;
+final batch = db.batch();
+batch.set(db.collection('users').doc(newUid), data);
+if (_student && u.studentId.isNotEmpty) {
+final sref = db.yearCol('students').doc(u.studentId);
+final sd = await sref.get();
+final oldPhone = u.phone.replaceAll(RegExp(r'\D'), '');
+final phones = <String>[
+digits,
+for (final e in ((sd.data()?['phones'] as List?) ?? const []))
+if ('$e' != digits && '$e' != oldPhone) '$e',
+];
+batch.update(sref, {
+'accountUid': newUid,
+'phone': digits,
+'phones': phones,
+'username': digits,
+});
+}
+await batch.commit();
+created = null; // everything is saved: keep the new account
+
+// staff record (Teachers tab) keeps the same e-mail as the login
+if (!_student && oldEmail.isNotEmpty) {
+try {
+final t = await db
+    .collection('teachers')
+    .where('email', isEqualTo: oldEmail.toLowerCase())
+    .get();
+for (final d in t.docs) {
+await d.reference.update({'email': newEmail});
+}
+} catch (_) {}
+}
+
+// retire the old login
+if (!retire) {
+final ok = await _removeOld(auth, u, oldEmail);
+if (ok) {
+await oldRef.delete();
+} else {
+// cannot delete it: block it so it can never sign in as someone
+await oldRef.set({'approved': false, 'rejected': true},
+SetOptions(merge: true));
+}
+} else {
+await oldRef.delete();
+}
+try {
+await auth.signOut();
+} catch (_) {}
+if (mounted) {
+Navigator.pop(
+context,
+'Login changed. ${_student ? 'Phone' : 'E-mail'}: '
+'${_student ? digits : newEmail}');
+}
+} catch (e) {
+try {
+await created?.delete(); // leave no half-made account behind
+} catch (_) {}
+try {
+await auth?.signOut();
+} catch (_) {}
+if (mounted) _fail('$e');
+}
+}
+
+/// Deletes the old login account using the default passwords.
+static Future<bool> _removeOld(
+FirebaseAuth auth, UserProfile u, String email) async {
+if (email.isEmpty) return true;
+final local = email.split('@').first;
+final tries = <String>{
+if (email.endsWith('@$kStudentEmailDomain')) local,
+if (u.phone.trim().isNotEmpty) u.phone.replaceAll(RegExp(r'\D'), ''),
+email.toLowerCase(),
+email,
+}.where((x) => x.length >= 6).toList();
+for (final pw in tries) {
+try {
+final c =
+await auth.signInWithEmailAndPassword(email: email, password: pw);
+await c.user!.delete();
+return true;
+} on FirebaseAuthException catch (e) {
+if (e.code == 'user-not-found') return true;
+if (e.code == 'invalid-credential' ||
+e.code == 'wrong-password' ||
+e.code == 'invalid-login-credentials') {
+continue;
+}
+return false;
+}
+}
+return false;
+}
+
+@override
+Widget build(BuildContext context) {
+final u = widget.user;
+final name = u.name.isEmpty ? (u.email.isEmpty ? 'this user' : u.email) : u.name;
+return AlertDialog(
+title: const Text('Change login'),
+content: SizedBox(
+width: 380,
+child: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text('Login of $name'),
+const SizedBox(height: 12),
+TextField(
+controller: _id,
+enabled: !_busy,
+keyboardType: _student
+? TextInputType.phone
+    : TextInputType.emailAddress,
+decoration: InputDecoration(
+labelText: _student
+? 'Username (phone number)'
+    : 'Login e-mail',
+border: const OutlineInputBorder(),
+isDense: true),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _pw,
+obscureText: !_show,
+enabled: !_busy,
+decoration: InputDecoration(
+labelText: 'New password',
+helperText: _student
+? 'Empty = the phone number'
+    : 'Empty = the e-mail address',
+border: const OutlineInputBorder(),
+isDense: true,
+suffixIcon: IconButton(
+icon: Icon(_show ? Icons.visibility_off : Icons.visibility),
+onPressed: () => setState(() => _show = !_show),
+),
+),
+onSubmitted: (_) => _busy ? null : _save(),
+),
+const Padding(
+padding: EdgeInsets.only(top: 8),
+child: Text(
+'The role, pages and class settings stay the same. '
+'Older activity history stays under the old account.',
+style: TextStyle(fontSize: 12, color: Colors.black54)),
+),
+if (_error != null)
+Padding(
+padding: const EdgeInsets.only(top: 10),
+child: Text(_error!,
+style: const TextStyle(color: Colors.red, fontSize: 13)),
+),
+],
+),
+),
+),
+actions: [
+TextButton(
+onPressed: _busy ? null : () => Navigator.pop(context),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: _busy ? null : _save,
+child: _busy
+? const SizedBox(
+width: 18,
+height: 18,
+child: CircularProgressIndicator(strokeWidth: 2))
+    : const Text('Save'),
+),
+],
+);
+}
+}
+
 class _PermissionsCard extends StatefulWidget {
 /// 0 = everything, 1 = the users list only, 2 = the default access only.
 final int part;
@@ -42166,6 +42524,29 @@ return;
 }
 final msg = await showDialog<String>(
 context: c, builder: (_) => _SetPasswordDialog(user: u));
+if (msg != null && c.mounted) _toast(c, msg);
+}
+
+/// Administrator: change another person's login (username / e-mail and
+/// password) without a server. See [_ChangeLoginDialog].
+Future<void> _changeLogin(BuildContext c, UserProfile u) async {
+if (u.pending) {
+await showDialog<void>(
+context: c,
+builder: (ctx) => AlertDialog(
+title: const Text('No login yet'),
+content: const Text('This person has not signed in yet. Change the '
+'e-mail in the Teachers tab instead.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+],
+),
+);
+return;
+}
+final msg = await showDialog<String>(
+context: c, builder: (_) => _ChangeLoginDialog(user: u));
 if (msg != null && c.mounted) _toast(c, msg);
 }
 
@@ -42588,14 +42969,18 @@ _run(context,
 ),
 if (!isMe) ...[
 const SizedBox(height: 10),
-Align(
-alignment: Alignment.centerLeft,
-child: OutlinedButton.icon(
+Wrap(spacing: 8, runSpacing: 8, children: [
+OutlinedButton.icon(
+icon: const Icon(Icons.manage_accounts, size: 18),
+label: const Text('Change login / password'),
+onPressed: () => _changeLogin(context, u),
+),
+OutlinedButton.icon(
 icon: const Icon(Icons.lock_reset, size: 18),
-label: const Text('Change password'),
+label: const Text('Change password only'),
 onPressed: () => _resetPassword(context, u),
 ),
-),
+]),
 ],
 const SizedBox(height: 12),
 Text(u.fullAccess ? 'Pages (administrators see all)' : 'Pages this user can see',
