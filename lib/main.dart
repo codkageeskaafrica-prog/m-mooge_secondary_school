@@ -7673,6 +7673,8 @@ class _ExamCell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final received = record.received;
+    var files = (record.hasFile ? 1 : 0) + record.extras.length;
+    if (received && files == 0) files = 1;
     final row = Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
@@ -7690,7 +7692,21 @@ class _ExamCell extends StatelessWidget {
             context: context,
             builder: (_) => UploadDialog(record: record, service: service),
           ),
-          icon: Icon(received ? Icons.check : Icons.upload_file, size: 16),
+          // the round badge shows how many files this exam has (like Assignments)
+          icon: Container(
+            constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            alignment: Alignment.center,
+            child: Text('$files',
+                style: TextStyle(
+                    color: received ? kGreen : kRed,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12)),
+          ),
           label: Text(received ? 'Received' : 'Pending'),
           style: ElevatedButton.styleFrom(
             backgroundColor: received ? kGreen : kRed,
