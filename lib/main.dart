@@ -23995,13 +23995,9 @@ child: Text(note, style: const TextStyle(fontSize: 13.5)),
 
 Widget _transcript(List<String> allExams, Map<String, ResultMarks> data) {
 final cs = Theme.of(context).colorScheme;
-// Term 1 = the 1st + 2nd exam of the Settings > Exams list, Term 2 = the 3rd
-// + 4th, Grand total = every released exam. Only released exams count.
-final order = appSettings.value.examOptions;
-List<String> term(int from) => [
-for (final e in order.skip(from).take(2))
-if (allExams.contains(e)) e
-];
+// Term 1 = the 1st + 2nd RELEASED exam (in the Settings > Exams order),
+// Term 2 = the 3rd + 4th, Grand total = every released exam.
+List<String> term(int from) => allExams.skip(from).take(2).toList();
 final t1 = term(0), t2 = term(2);
 final viewKeys = <String>[
 if (allExams.length > 1) 'all',
