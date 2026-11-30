@@ -23995,16 +23995,35 @@ child: Text(note, style: const TextStyle(fontSize: 13.5)),
 
 Widget _transcript(List<String> allExams, Map<String, ResultMarks> data) {
 final cs = Theme.of(context).colorScheme;
-// Term 1 = the 1st + 2nd RELEASED exam (in the Settings > Exams order),
-// Term 2 = the 3rd + 4th, Grand total = every released exam.
-List<String> term(int from) => allExams.skip(from).take(2).toList();
-final t1 = term(0), t2 = term(2);
-final viewKeys = <String>[
-for (final e in allExams) 'e:$e',
+// Term 1 = Monthly1 + Mid-term, Term 2 = Monthly2 + Final, Grand total = all
+// four (found by name, whatever the year). If the exams are named differently,
+// the 1st + 2nd and the 3rd + 4th released exams are used instead.
+String norm(String e) => e.toLowerCase().replaceAll(RegExp(r'[\s\-_]'), '');
+String? named(String key) {
+for (final e in allExams) {
+if (norm(e).contains(key)) return e;
+}
+return null;
+}
+
+final n1 = [named('monthly1'), named('midterm')].whereType<String>().toList();
+final n2 = [named('monthly2'), named('final')].whereType<String>().toList();
+final useNames = n1.isNotEmpty || n2.isNotEmpty;
+final t1 = useNames ? n1 : allExams.take(2).toList();
+final t2 = useNames ? n2 : allExams.skip(2).take(2).toList();
+final fourExams = [...t1, ...t2];
+final otherExams = [
+for (final e in allExams)
+if (!fourExams.contains(e)) e
+];
+// chips: the exams in order, then the totals
+final examKeys = [for (final e in [...otherExams, ...fourExams]) 'e:$e'];
+final totalKeys = <String>[
 if (t1.isNotEmpty) 't1',
 if (t2.isNotEmpty) 't2',
-if (allExams.length > 1) 'g',
+if (fourExams.length > 1) 'g',
 ];
+final viewKeys = [...examKeys, ...totalKeys];
 String viewLabel(String k) => k == 'all'
 ? 'All exams'
     : k == 't1'
@@ -24021,7 +24040,7 @@ exams = t1;
 } else if (view == 't2') {
 exams = t2;
 } else if (view == 'g') {
-exams = allExams;
+exams = fourExams;
 } else if (view.startsWith('e:')) {
 exams = [view.substring(2)];
 } else {
@@ -24197,12 +24216,19 @@ style: const TextStyle(color: Colors.white70, fontSize: 13)),
 if (viewKeys.length > 1)
 Padding(
 padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+for (final group in [examKeys, totalKeys])
+if (group.isNotEmpty)
+Padding(
+padding: const EdgeInsets.only(bottom: 6),
 child: Wrap(spacing: 8, runSpacing: 4, children: [
-for (final k in viewKeys)
+for (final k in group)
 ChoiceChip(
 label: Text(viewLabel(k)),
 selected: view == k,
 onSelected: (_) => setState(() => _view = k),
+),
+]),
 ),
 ]),
 ),
