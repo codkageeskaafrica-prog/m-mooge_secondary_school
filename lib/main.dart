@@ -23834,6 +23834,8 @@ class _StudentResultsBodyState extends State<_StudentResultsBody> {
 late Future<Map<String, ResultMarks>> _f = _load();
 String _form = ''; // the student's form (to know what is released)
 String _first = ''; // the student's first name (for the release note)
+// what the student looks at: 'all' | 'e:<exam>' | 't1' | 't2' | 'g'
+String _view = 'all';
 
 Future<Map<String, ResultMarks>> _load() async {
 _form = await _studentFormOf(widget.studentId);
@@ -23991,8 +23993,46 @@ child: Text(note, style: const TextStyle(fontSize: 13.5)),
 );
 }
 
-Widget _transcript(List<String> exams, Map<String, ResultMarks> data) {
+Widget _transcript(List<String> allExams, Map<String, ResultMarks> data) {
 final cs = Theme.of(context).colorScheme;
+// Term 1 = the 1st + 2nd exam of the Settings > Exams list, Term 2 = the 3rd
+// + 4th, Grand total = every released exam. Only released exams count.
+final order = appSettings.value.examOptions;
+List<String> term(int from) => [
+for (final e in order.skip(from).take(2))
+if (allExams.contains(e)) e
+];
+final t1 = term(0), t2 = term(2);
+final viewKeys = <String>[
+if (allExams.length > 1) 'all',
+for (final e in allExams) 'e:$e',
+if (t1.isNotEmpty) 't1',
+if (t2.isNotEmpty) 't2',
+if (allExams.length > 1) 'g',
+];
+String viewLabel(String k) => k == 'all'
+? 'All exams'
+    : k == 't1'
+? 'Term 1 total'
+    : k == 't2'
+? 'Term 2 total'
+    : k == 'g'
+? 'Grand total'
+    : k.substring(2);
+var view = viewKeys.contains(_view) ? _view : 'all';
+List<String> exams;
+if (view == 't1') {
+exams = t1;
+} else if (view == 't2') {
+exams = t2;
+} else if (view == 'g') {
+exams = allExams;
+} else if (view.startsWith('e:')) {
+exams = [view.substring(2)];
+} else {
+exams = allExams;
+}
+final sumMode = view == 't1' || view == 't2' || view == 'g';
 final subs = <String>[
 for (final s in ExamService.subjects)
 if (exams.any((e) => data[e]!.marks.containsKey(s))) s,
@@ -24025,6 +24065,18 @@ best = sub;
 }
 }
 String f1(double v) => _fmtMark(double.parse(v.toStringAsFixed(1)));
+// the sum of the marks of a subject over the shown exams (Term / Grand total)
+double? subSum(String sub) {
+final v = [
+for (final e in exams)
+if (data[e]!.marks[sub] != null) data[e]!.marks[sub]!
+];
+return v.isEmpty ? null : v.fold<double>(0.0, (a, b) => a + b);
+}
+
+int subCount(String sub) =>
+exams.where((e) => data[e]!.marks[sub] != null).length;
+final totalSum = exams.fold<double>(0.0, (a, e) => a + data[e]!.total);
 
 const bold = TextStyle(fontWeight: FontWeight.w700);
 final head = Color.lerp(cs.primary, Colors.black, 0.25)!;
@@ -24143,12 +24195,25 @@ style: const TextStyle(color: Colors.white70, fontSize: 13)),
 ),
 ]),
 ),
+// ---- what to show ----
+if (viewKeys.length > 1)
+Padding(
+padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+child: Wrap(spacing: 8, runSpacing: 4, children: [
+for (final k in viewKeys)
+ChoiceChip(
+label: Text(viewLabel(k)),
+selected: view == k,
+onSelected: (_) => setState(() => _view = k),
+),
+]),
+),
 // ---- summary ----
 Padding(
 padding: const EdgeInsets.fromLTRB(12, 14, 12, 4),
 child: Row(children: [
-tile('Overall average',
-Text(f1(overall),
+tile(sumMode ? 'Total marks' : 'Overall average',
+Text(sumMode ? _fmtMark(totalSum) : f1(overall),
 style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800))),
 tile('Overall grade', gradeBadge(overallG, size: 38)),
 tile(
@@ -24204,7 +24269,9 @@ label('Subject'),
 for (final e in exams)
 cell(Text(e,
 textAlign: TextAlign.center, style: bold)),
-if (multi) cell(const Text('Average', style: bold)),
+if (multi)
+cell(Text(sumMode ? 'Total' : 'Average',
+style: bold)),
 ]),
 for (var r = 0; r < subs.length; r++)
 TableRow(
@@ -24223,8 +24290,17 @@ style: TextStyle(color: cs.onSurfaceVariant))
 if (multi)
 cell(subAvg(subs[r]) == null
 ? const Text('-')
+    : sumMode
+? pill(
+_fmtMark(subSum(subs[r])!),
+_gradeColor(_gradeOf(
+subSum(subs[r])! /
+subCount(subs[r]),
+max: mx,
+form: _form)))
     : markPill(double.parse(
-subAvg(subs[r])!.toStringAsFixed(1)))),
+subAvg(subs[r])!
+    .toStringAsFixed(1)))),
 ]),
 TableRow(
 decoration: BoxDecoration(
@@ -24235,7 +24311,10 @@ children: [
 label('Total'),
 for (final e in exams)
 cell(Text(_fmtMark(data[e]!.total), style: bold)),
-if (multi) cell(const SizedBox.shrink()),
+if (multi)
+cell(sumMode
+? Text(_fmtMark(totalSum), style: bold)
+    : const SizedBox.shrink()),
 ]),
 TableRow(
 decoration: BoxDecoration(color: cs.primary.withAlpha(18)),
