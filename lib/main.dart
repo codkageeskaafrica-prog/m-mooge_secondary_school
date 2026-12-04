@@ -17709,7 +17709,103 @@ class SchoolService {
       await _sections.doc(c.id).delete();
       total += n;
     }
+    await _saveExamLayout();
     return (classes: chosen.length, students: total);
+  }
+
+  /// Saves the sections of the ACTIVE exam right away, so every exam keeps
+  /// its own sections even if the exam is not switched afterwards.
+  Future<void> _saveExamLayout() async {
+    try {
+      final exam = appSettings.value.currentExam;
+      if (exam.isNotEmpty) await ExamLayoutService.save(exam);
+    } catch (e) {
+      debugPrint('Saving the exam layout failed: $e');
+    }
+  }
+
+  /// Adds ONE more section to a class that is already divided
+  /// (1A-A, 1A-B -> 1A-C). Returns the new section name.
+  Future<String> addSectionToClass(String form, String classKey) async {
+    final all = (await _sections.get()).docs.map(SectionInfo.fromDoc).toList();
+    final used = {
+      for (final x in all)
+        if (x.form == form && x.isSub && x.classKey == classKey)
+          x.subName.toUpperCase()
+    };
+    if (used.isEmpty) {
+      throw Exception('${SectionInfo.code(form, classKey)} is not divided yet.');
+    }
+    var i = 1;
+    while (used.contains(String.fromCharCode(64 + i)) && i < 26) {
+      i++;
+    }
+    if (used.contains(String.fromCharCode(64 + i))) {
+      throw Exception('A class can have at most 26 sections.');
+    }
+    final name = '$classKey-${String.fromCharCode(64 + i)}';
+    await _sections.doc().set({
+      'form': form,
+      'name': name,
+      'updatedBy': _uid,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+    await _saveExamLayout();
+    return name;
+  }
+
+  /// Makes a divided class whole (undivided) again: every student of its
+  /// sections goes back to the whole class and the sections are removed.
+  /// Returns the id of the whole class (null when it was not divided).
+  Future<String?> _undivide(String form, String classKey) async {
+    final all = (await _sections.get()).docs.map(SectionInfo.fromDoc).toList();
+    final inClass =
+    all.where((x) => x.form == form && x.classKey == classKey).toList();
+    final subs = inClass.where((x) => x.isSub).toList();
+    if (subs.isEmpty) return null;
+    if (inClass.any((x) => !x.isSub)) {
+      throw Exception('${SectionInfo.code(form, classKey)} has the whole class '
+          'and sections at the same time. Fix it with Reset sections first.');
+    }
+    final ref = _sections.doc();
+    await ref.set({
+      'form': form,
+      'name': classKey,
+      'updatedBy': _uid,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+    for (final x in subs) {
+      final docs = (await _students.where('sectionId', isEqualTo: x.id).get())
+          .docs;
+      for (var i = 0; i < docs.length; i += 400) {
+        final b = _db.batch();
+        for (final d in docs.skip(i).take(400)) {
+          b.update(d.reference, {'sectionId': ref.id});
+        }
+        await b.commit();
+      }
+      await _sections.doc(x.id).delete();
+    }
+    return ref.id;
+  }
+
+  /// Public: make one class undivided again (this exam only).
+  Future<int> undivideClass(String form, String classKey) async {
+    final id = await _undivide(form, classKey);
+    if (id == null) return 0;
+    final n = (await _students.where('sectionId', isEqualTo: id).get()).size;
+    await _saveExamLayout();
+    return n;
+  }
+
+  /// Gives ONE class its own number of sections (this exam only): the
+  /// students are put back in the class and shared again, sorted by name.
+  Future<int> redivideClass(String form, String classKey, int count) async {
+    if (count < 2) return undivideClass(form, classKey);
+    final id = await _undivide(form, classKey);
+    if (id == null) throw Exception('This class is not divided.');
+    final r = await divideMany({id: count});
+    return r.students;
   }
 
   // ---------------- Download / upload of the student lists ----------------
@@ -19438,7 +19534,9 @@ class _SectionsScreenState extends State<SectionsScreen> {
   /// One section (a whole class like 1C, or a part of a class like 1B-A).
   Widget _sectionTile(BuildContext context, SchoolService service,
       SectionInfo s, Map<String, int> counts,
-      {bool sub = false, List<String> matches = const []}) {
+      {bool sub = false,
+        List<String> matches = const [],
+        VoidCallback? onDivide}) {
     final n = counts[s.id] ?? 0;
     final open = () => Navigator.of(context).push(
       MaterialPageRoute(
@@ -19476,7 +19574,9 @@ class _SectionsScreenState extends State<SectionsScreen> {
       ),
       trailing: PopupMenuButton<String>(
         onSelected: (v) {
-          if (v == 'edit') {
+          if (v == 'divide') {
+            onDivide?.call();
+          } else if (v == 'edit') {
             showDialog(
               context: context,
               builder: (_) => SectionDialog(service: service, section: s),
@@ -19485,9 +19585,12 @@ class _SectionsScreenState extends State<SectionsScreen> {
             _delete(context, service, s);
           }
         },
-        itemBuilder: (_) => const [
-          PopupMenuItem(value: 'edit', child: Text('Edit')),
-          PopupMenuItem(value: 'delete', child: Text('Delete')),
+        itemBuilder: (_) => [
+          if (onDivide != null)
+            const PopupMenuItem(
+                value: 'divide', child: Text('Divide into sections')),
+          const PopupMenuItem(value: 'edit', child: Text('Edit')),
+          const PopupMenuItem(value: 'delete', child: Text('Delete')),
         ],
       ),
     );
@@ -19539,6 +19642,123 @@ class _SectionsScreenState extends State<SectionsScreen> {
     return pick.fold<int>(0, (a, s) => a + (counts[s.id] ?? 0));
   }
 
+  /// Asks how many sections ONE class gets (2-8).
+  Future<int?> _askCount(BuildContext context, String title,
+      {int initial = 2}) {
+    var n = initial.clamp(2, 8);
+    return showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: Text(title),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                  'Only for ${appSettings.value.currentExam}. Other exams '
+                      'keep their own sections.',
+                  style:
+                  const TextStyle(fontSize: 12.5, color: Colors.black54)),
+              const SizedBox(height: 12),
+              DropdownButton<int>(
+                value: n,
+                isExpanded: true,
+                items: [
+                  for (var i = 2; i <= 8; i++)
+                    DropdownMenuItem(value: i, child: Text('$i sections')),
+                ],
+                onChanged: (v) => setD(() => n = v ?? n),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, n),
+                child: const Text('OK')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _confirm(BuildContext context, String title, String text) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(text),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Continue')),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  /// Menu of ONE class (every class has its own sections, and every exam
+  /// has its own layout: the change is saved for the active exam only).
+  Future<void> _classAction(BuildContext context, SchoolService service,
+      String form, String key, List<SectionInfo> list, String action) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final code = SectionInfo.code(form, key);
+    final exam = appSettings.value.currentExam;
+    final subs = list.where((s) => s.isSub).length;
+
+    Future<void> run(Future<String> Function() f) async {
+      try {
+        final msg = await f();
+        messenger.showSnackBar(SnackBar(content: Text('$msg ($exam)')));
+      } catch (e) {
+        messenger.showSnackBar(SnackBar(
+            content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
+      }
+    }
+
+    if (action == 'add') {
+      await run(() async {
+        final nm = await service.addSectionToClass(form, key);
+        return 'Added ${SectionInfo.code(form, nm)}';
+      });
+    } else if (action == 'divide') {
+      final whole = list.firstWhere((s) => !s.isSub, orElse: () => list.first);
+      final n = await _askCount(context, 'Divide $code');
+      if (n == null || !context.mounted) return;
+      await run(() async {
+        final r = await service.divideMany({whole.id: n});
+        return 'Divided $code into $n sections (${r.students} students)';
+      });
+    } else if (action == 'count') {
+      final n = await _askCount(context, 'Sections of $code', initial: subs);
+      if (n == null || !context.mounted || n == subs) return;
+      final ok = await _confirm(context, 'Change $code to $n sections?',
+          'The students are shared again between the $n sections. '
+              'Old attendance records are not moved.');
+      if (!ok || !context.mounted) return;
+      await run(() async {
+        final c = await service.redivideClass(form, key, n);
+        return '$code now has $n sections ($c students)';
+      });
+    } else if (action == 'undo') {
+      final ok = await _confirm(context, 'Make $code undivided?',
+          'All students of its sections go back to the whole class and the '
+              'sections are removed. Old attendance records are not moved.');
+      if (!ok || !context.mounted) return;
+      await run(() async {
+        final c = await service.undivideClass(form, key);
+        return '$code is undivided again ($c students)';
+      });
+    }
+  }
+
   /// A class: a plain card when it is not divided, otherwise a card that
   /// holds its sections (1B -> 1B-A, 1B-B, 1B-C).
   Widget _classCard(BuildContext context, SchoolService service, String form,
@@ -19551,9 +19771,13 @@ class _SectionsScreenState extends State<SectionsScreen> {
     list.sort(byName);
     final shown = [...(visible ?? list)]..sort(byName);
     if (list.length == 1 && !list.first.isSub) {
+      // an UNDIVIDED class: shown like the divided ones, it can be divided
+      // on its own (its own number of sections)
       return Card(
           child: _sectionTile(context, service, list.first, counts,
-              matches: matches[list.first.id] ?? const []));
+              matches: matches[list.first.id] ?? const [],
+              onDivide: () => _classAction(
+                  context, service, form, key, list, 'divide')));
     }
 // The whole class (1A) already holds every student, so its sections
 // (1A-A, 1A-B ...) are not counted again and the whole-class row is hidden.
@@ -19570,8 +19794,25 @@ class _SectionsScreenState extends State<SectionsScreen> {
           backgroundColor: Color(0xFFD7BDE2),
           child: Icon(Icons.account_tree, color: Color(0xFF7D3C98)),
         ),
-        title: Text(SectionInfo.code(form, key),
-            style: const TextStyle(fontWeight: FontWeight.bold)),
+        title: Row(children: [
+          Expanded(
+            child: Text(SectionInfo.code(form, key),
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'This class only',
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.more_vert, size: 20),
+            onSelected: (v) =>
+                _classAction(context, service, form, key, list, v),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'add', child: Text('Add a section')),
+              PopupMenuItem(
+                  value: 'count', child: Text('Change number of sections')),
+              PopupMenuItem(value: 'undo', child: Text('Make undivided')),
+            ],
+          ),
+        ]),
         subtitle: Text('${_students(total)} · ${subs.length} sections'),
         children: [
           for (final s in shown.where((s) => s.isSub))
@@ -20073,9 +20314,11 @@ class _DivideDialogState extends State<DivideDialog> {
     }
   }
 
+  // only the UNDIVIDED classes are listed (a divided class is changed from
+  // its own menu in the Sections screen)
   List<SectionInfo> _inForm(String f) => [
     for (final s in _sections)
-      if (s.form == f) s,
+      if (s.form == f && !s.isSub) s,
   ]..sort((a, b) => a.name.toUpperCase().compareTo(b.name.toUpperCase()));
 
   void _setMany(Iterable<SectionInfo> list, int? n) => setState(() {
@@ -20165,10 +20408,18 @@ class _DivideDialogState extends State<DivideDialog> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Text(
+                  'Each class gets its own number of sections, for '
+                      '${appSettings.value.currentExam} only. Other exams '
+                      'keep their own sections.',
+                  style: const TextStyle(
+                      fontSize: 12, color: Colors.black54)),
+              const SizedBox(height: 8),
               Row(children: [
                 Expanded(
                     child: Text('All classes, all forms', style: bold)),
-                _picker(null, (v) => _setMany(_sections, v),
+                _picker(null,
+                        (v) => _setMany(_sections.where((s) => !s.isSub), v),
                     none: 'Set all...'),
               ]),
               const Divider(),
