@@ -17648,45 +17648,57 @@ class SchoolService {
       Map<String, int> plan) async {
     final snap = await _sections.get();
     final all = snap.docs.map(SectionInfo.fromDoc).toList();
-    final taken = <String>{
-      for (final s in all) '${s.form}|${s.name.toUpperCase()}',
-    };
-    final chosen = all.where((s) => (plan[s.id] ?? 0) >= 2).toList();
-    for (final c in chosen) {
-      final count = plan[c.id]!;
-      for (var i = 1; i <= count; i++) {
-        final nm = '${c.name.toUpperCase()}-${String.fromCharCode(64 + i)}';
-        if (taken.contains('${c.form}|$nm')) {
-          throw Exception('${SectionInfo.code(c.form, nm)} already exists.');
-        }
+
+    // One job per CLASS (form + class letter). A class may be listed as the
+    // whole class (2D) and/or already have parts (2D-A, 2D-B...). Whatever
+    // exists for that class is merged back first, so the new sections never
+    // clash with old ones ("2D-A already exists").
+    final jobs = <String, ({String form, String key, int count})>{};
+    for (final s in all) {
+      final n = plan[s.id] ?? 0;
+      if (n < 2) continue;
+      final k = '${s.form}|${s.classKey}';
+      final old = jobs[k];
+      // the whole class wins over a part when both are in the plan
+      if (old == null || !s.isSub) {
+        jobs[k] = (form: s.form, key: s.classKey, count: n);
       }
     }
 
     var total = 0;
-    for (final c in chosen) {
-      final count = plan[c.id]!;
-      // 1) the new sections of this class
+    for (final job in jobs.values) {
+      final count = job.count;
+      final olds = all
+          .where((x) => x.form == job.form && x.classKey == job.key)
+          .toList();
+      final oldIds = {for (final o in olds) o.id};
+
+      // 1) all students of the class (whole class + any existing parts)
+      final docs = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+      for (final o in olds) {
+        docs.addAll((await _students.where('sectionId', isEqualTo: o.id).get())
+            .docs);
+      }
+      docs.sort((a, b) => '${a.data()['name'] ?? ''}'
+          .toLowerCase()
+          .compareTo('${b.data()['name'] ?? ''}'.toLowerCase()));
+
+      // 2) the new sections of this class
       final newIds = <String>[];
       final cb = _db.batch();
       for (var i = 1; i <= count; i++) {
         final ref = _sections.doc();
         newIds.add(ref.id);
         cb.set(ref, {
-          'form': c.form,
-          'name': '${c.name.toUpperCase()}-${String.fromCharCode(64 + i)}',
+          'form': job.form,
+          'name': '${job.key}-${String.fromCharCode(64 + i)}',
           'updatedBy': _uid,
           'updatedAt': FieldValue.serverTimestamp(),
         });
       }
       await cb.commit();
 
-      // 2) its students, sorted by name, shared equally
-      final docs = [
-        ...(await _students.where('sectionId', isEqualTo: c.id).get()).docs
-      ];
-      docs.sort((a, b) => '${a.data()['name'] ?? ''}'
-          .toLowerCase()
-          .compareTo('${b.data()['name'] ?? ''}'.toLowerCase()));
+      // 3) share the students equally
       final n = docs.length;
       final base = n ~/ count, extra = n % count;
       final moves = <(DocumentReference<Map<String, dynamic>>, String)>[];
@@ -17705,12 +17717,14 @@ class SchoolService {
         await b.commit();
       }
 
-      // 3) the old class is now empty: remove it
-      await _sections.doc(c.id).delete();
+      // 4) the old class and its old parts are empty now: remove them
+      for (final id in oldIds) {
+        await _sections.doc(id).delete();
+      }
       total += n;
     }
     await _saveExamLayout();
-    return (classes: chosen.length, students: total);
+    return (classes: jobs.length, students: total);
   }
 
   /// Saves the sections of the ACTIVE exam right away, so every exam keeps
