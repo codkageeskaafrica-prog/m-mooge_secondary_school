@@ -17633,6 +17633,20 @@ class SchoolService {
     }, SetOptions(merge: true));
   }
 
+  /// Same name written with different spaces / capitals counts as one.
+  static String _nameKey(Object? v) =>
+      '$v'.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Each student once (a copy of a student in a divided class is not a
+  /// second student). Keeps the first spelling, drops empty names' repeats.
+  static List<String> _uniqueNames(Iterable<String> names) {
+    final seen = <String>{};
+    return [
+      for (final n in names)
+        if (seen.add(_nameKey(n))) n,
+    ];
+  }
+
   /// Divides EACH selected class into [count] sections of its own:
   /// 1A becomes 1A-A, 1A-B, 1A-C... The students of the class are sorted by
   /// name and shared equally (the first sections get one extra student if
@@ -17674,10 +17688,25 @@ class SchoolService {
       final oldIds = {for (final o in olds) o.id};
 
       // 1) all students of the class (whole class + any existing parts)
+      // A student of a part (2D-A) is only a COPY of the student of the
+      // whole class (2D), so each name is kept ONCE (the whole class first)
+      // and the extra copies are deleted. Otherwise every student would
+      // appear twice in the new sections.
       final docs = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
-      for (final o in olds) {
-        docs.addAll((await _students.where('sectionId', isEqualTo: o.id).get())
-            .docs);
+      final dupes = <DocumentReference<Map<String, dynamic>>>[];
+      final seen = <String>{};
+      final ordered = [...olds]
+        ..sort((a, b) => (a.isSub ? 1 : 0).compareTo(b.isSub ? 1 : 0));
+      for (final o in ordered) {
+        for (final d
+        in (await _students.where('sectionId', isEqualTo: o.id).get()).docs) {
+          final key = _nameKey(d.data()['name']);
+          if (key.isEmpty || seen.add(key)) {
+            docs.add(d);
+          } else {
+            dupes.add(d.reference);
+          }
+        }
       }
       docs.sort((a, b) => '${a.data()['name'] ?? ''}'
           .toLowerCase()
@@ -17717,7 +17746,15 @@ class SchoolService {
         await b.commit();
       }
 
-      // 4) the old class and its old parts are empty now: remove them
+      // 4) the copies are not needed any more, and the old class and its
+      //    old parts are empty now: remove them
+      for (var i = 0; i < dupes.length; i += 400) {
+        final b = _db.batch();
+        for (final r in dupes.skip(i).take(400)) {
+          b.delete(r);
+        }
+        await b.commit();
+      }
       for (final id in oldIds) {
         await _sections.doc(id).delete();
       }
@@ -17849,7 +17886,7 @@ class SchoolService {
     final sb = StringBuffer('\uFEFF')..write('Form,Section,Student name\r\n');
     var count = 0;
     for (final s in list) {
-      final st = (names[s.id] ?? <String>[])
+      final st = _uniqueNames(names[s.id] ?? <String>[])
         ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
       if (st.isEmpty) {
         sb.write('${q(s.form)},${q(s.name)},\r\n');
@@ -17911,8 +17948,10 @@ class SchoolService {
       final m = d.data();
       (names['${m['sectionId']}'] ??= []).add('${m['name'] ?? ''}');
     }
-    for (final l in names.values) {
+    for (final k in names.keys.toList()) {
+      final l = _uniqueNames(names[k]!);
       l.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+      names[k] = l;
     }
     secs.sort((a, b) {
       final c = a.form.compareTo(b.form);
