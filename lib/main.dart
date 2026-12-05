@@ -11291,6 +11291,74 @@ Future<void> logStudentEvents(List<Map<String, dynamic>> events) async {
   } catch (_) {}
 }
 
+/// Puts a deleted student back from the copy kept when it was deleted. The
+/// class is created again too when it was deleted as well.
+Future<String> restoreDeletedStudent(String studentId) async {
+  final db = FirebaseFirestore.instance;
+  final ref = db.yearCol('deletedStudents').doc(studentId);
+  final d = await ref.get();
+  if (!d.exists) throw Exception('No backup of this student was saved.');
+  final m = Map<String, dynamic>.from(d.data()!);
+  for (final k in ['deletedReason', 'deletedAt', 'deletedBy']) {
+    m.remove(k);
+  }
+  final name = '${m['name'] ?? ''}';
+  final sid = '${m['sectionId'] ?? ''}';
+  final secRef = db.yearCol('sections').doc(sid);
+  var secDoc = await secRef.get();
+  if (!secDoc.exists) {
+    final bk = await db.yearCol('deletedSections').doc(sid).get();
+    if (!bk.exists) {
+      throw Exception('The class of $name was deleted and no copy of it was '
+          'kept. Create the class again in Sections, then move the student.');
+    }
+    final sm = Map<String, dynamic>.from(bk.data()!);
+    sm.remove('deletedAt');
+    sm.remove('deletedBy');
+    await secRef.set(sm);
+    secDoc = await secRef.get();
+    try {
+      await bk.reference.delete();
+    } catch (_) {}
+  }
+  // the same person must not be in the class twice
+  final key = _personKey(name);
+  final cls = SectionInfo.fromDoc(secDoc);
+  final secs = await db.yearCol('sections').get();
+  final sibs = [
+    for (final x in secs.docs)
+      if (SectionInfo.fromDoc(x).form == cls.form &&
+          SectionInfo.fromDoc(x).classKey == cls.classKey)
+        x.id
+  ];
+  for (var i = 0; i < sibs.length; i += 30) {
+    final q = await db
+        .yearCol('students')
+        .where('sectionId', whereIn: sibs.skip(i).take(30).toList())
+        .get();
+    for (final x in q.docs) {
+      if (x.id != studentId &&
+          key.isNotEmpty &&
+          _personKey('${x.data()['name'] ?? ''}') == key) {
+        throw Exception('$name is already in this class, so the deleted '
+            'copy was not restored.');
+      }
+    }
+  }
+  await db.yearCol('students').doc(studentId).set(m);
+  await ref.delete();
+  final label = (await _sectionLabels())[sid] ?? '';
+  await logStudentEvents([
+    {
+      'type': 'added',
+      'studentId': studentId,
+      'studentName': name,
+      'to': label.isEmpty ? 'Restored' : '$label (restored)',
+    }
+  ]);
+  return name;
+}
+
 /// section id -> readable class label (3C, 3C - Section B ...).
 Future<Map<String, String>> _sectionLabels() async {
   try {
@@ -11446,11 +11514,106 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
     ('added', 'New students', Icons.person_add_alt_1),
     ('moved', 'Transferred', Icons.swap_horiz),
     ('deleted', 'Deleted', Icons.person_remove_alt_1),
+    ('teachers', 'Deleted teachers', Icons.badge_outlined),
   ];
 
-  Widget _studentRow(Map<String, dynamic> m) {
+  // ids of the deleted students that have a copy (they can be restored)
+  late final Stream<Set<String>> _backupIds = FirebaseFirestore.instance
+      .yearCol('deletedStudents')
+      .snapshots()
+      .map((q) => {for (final d in q.docs) d.id})
+      .asBroadcastStream();
+  final Set<String> _restoring = {};
+
+  Future<void> _restore(String key, String what,
+      Future<String> Function() run) async {
+    if (_restoring.contains(key)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _restoring.add(key));
+    try {
+      final name = await run();
+      messenger.showSnackBar(SnackBar(content: Text('$name restored')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Could not restore $what: '
+              '${'$e'.replaceFirst('Exception: ', '')}')));
+    } finally {
+      if (mounted) setState(() => _restoring.remove(key));
+    }
+  }
+
+  Widget _restoreButton(String key, String what, Future<String> Function() run) =>
+      TextButton.icon(
+        style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 8)),
+        onPressed: _restoring.contains(key) ? null : () => _restore(key, what, run),
+        icon: _restoring.contains(key)
+            ? const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2))
+            : const Icon(Icons.restore, size: 18),
+        label: const Text('Restore'),
+      );
+
+  Widget _deletedTeachers() {
+    final tf = DateFormat('d MMM yyyy, HH:mm');
+    return StreamBuilder<List<Map<String, dynamic>>>(
+      stream: TeacherService().watchDeleted(),
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return Text('Could not load the deleted teachers.\n${snap.error}',
+              style: const TextStyle(color: Colors.red));
+        }
+        if (!snap.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        final rows = snap.data!;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const SizedBox(height: 12),
+          Text('Deleted teachers and staff (${rows.length})',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          if (rows.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text('No teacher or staff member was deleted.', style: _hint),
+            ),
+          for (final m in rows)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: CircleAvatar(
+                radius: 18,
+                backgroundColor: Colors.red.withOpacity(0.12),
+                child: Icon(Icons.badge_outlined,
+                    size: 18, color: Colors.red.shade700),
+              ),
+              title: Text('${m['name'] ?? ''}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: Text([
+                if ('${m['role'] ?? ''}'.isNotEmpty) '${m['role']}',
+                if (_time(m['deletedAt']) != null)
+                  'Deleted ${tf.format(_time(m['deletedAt'])!)}',
+              ].join(' · ')),
+              trailing: _restoreButton('t${m['id']}', 'this person', () async {
+                await TeacherService().restore('${m['id']}');
+                return '${m['name'] ?? 'Teacher'}';
+              }),
+            ),
+        ]);
+      },
+    );
+  }
+
+  Widget _studentRow(Map<String, dynamic> m, [Set<String> backups = const {}]) {
     final tf = DateFormat('d MMM yyyy, HH:mm');
     final type = '${m['type'] ?? ''}';
+    final sid = '${m['studentId'] ?? ''}';
+    final canRestore = type == 'deleted' && sid.isNotEmpty && backups.contains(sid);
     final from = '${m['from'] ?? ''}';
     final to = '${m['to'] ?? ''}';
     final by = '${m['byName'] ?? ''}';
@@ -11476,9 +11639,15 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
       title: Text('${m['studentName'] ?? ''}',
           style: const TextStyle(fontWeight: FontWeight.w600)),
       subtitle: Text('$what${by.isEmpty ? '' : ' - by $by'}'),
-      trailing: Text(
-          _time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
-          style: _hint),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        Text(_time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
+            style: _hint),
+        if (canRestore) ...[
+          const SizedBox(width: 6),
+          _restoreButton('s$sid', 'this student',
+                  () => restoreDeletedStudent(sid)),
+        ],
+      ]),
     );
   }
 
@@ -11519,27 +11688,33 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             : type == 'moved'
             ? 'No students were transferred on this date.'
             : 'No students were deleted on this date.';
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 12),
-            Text('$label (${rows.length})',
-                style:
-                const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: _pickRange,
-              icon: const Icon(Icons.calendar_today, size: 18),
-              label: Text(_rangeLabel()),
-            ),
-            if (rows.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(empty, style: _hint),
-              )
-            else
-              for (final m in rows) _studentRow(m),
-          ],
+        return StreamBuilder<Set<String>>(
+          stream: type == 'deleted' ? _backupIds : null,
+          builder: (context, bs) {
+            final backups = bs.data ?? const <String>{};
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 12),
+                Text('$label (${rows.length})',
+                    style:
+                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _pickRange,
+                  icon: const Icon(Icons.calendar_today, size: 18),
+                  label: Text(_rangeLabel()),
+                ),
+                if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(empty, style: _hint),
+                  )
+                else
+                  for (final m in rows) _studentRow(m, backups),
+              ],
+            );
+          },
         );
       },
     );
@@ -11646,7 +11821,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             const SizedBox(height: 4),
             Text(
                 widget.students
-                    ? 'New, transferred and deleted students'
+                    ? 'New, transferred and deleted students and teachers'
                     : 'Who logged in or out, and who is online',
                 style: _hint),
             const SizedBox(height: 10),
@@ -11662,6 +11837,8 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             ]),
             if (_filter == 'in' || _filter == 'out')
               _loginLog()
+            else if (_filter == 'teachers')
+              _deletedTeachers()
             else
               _studentLog(_filter),
           ],
@@ -21499,6 +21676,28 @@ class SchoolService {
     final st = await _students.where('sectionId', isEqualTo: id).get();
     final at = await _attendance.where('sectionId', isEqualTo: id).get();
     final label = (await _sectionLabels())[id] ?? '';
+    // copies of the class and of its students are kept first, so they can be
+    // restored (the attendance records of the class are not kept)
+    final secDoc = await _sections.doc(id).get();
+    if (secDoc.exists) {
+      await _db.yearCol('deletedSections').doc(id).set({
+        ...secDoc.data()!,
+        'deletedAt': FieldValue.serverTimestamp(),
+        'deletedBy': _uid,
+      });
+    }
+    for (var i = 0; i < st.docs.length; i += 400) {
+      final bk = _db.batch();
+      for (final d in st.docs.skip(i).take(400)) {
+        bk.set(_db.yearCol('deletedStudents').doc(d.id), {
+          ...d.data(),
+          'deletedReason': 'deleted',
+          'deletedAt': FieldValue.serverTimestamp(),
+          'deletedBy': _uid,
+        });
+      }
+      await bk.commit();
+    }
     final batch = _db.batch();
     for (final d in [...st.docs, ...at.docs]) {
       batch.delete(d.reference);
@@ -21757,6 +21956,16 @@ class SchoolService {
     try {
       m = (await _students.doc(id).get()).data();
     } catch (_) {}
+    // a copy is kept first, so the student can be restored
+    // (Settings > Activity log > Students activity > Deleted > Restore)
+    if (m != null) {
+      await _db.yearCol('deletedStudents').doc(id).set({
+        ...m,
+        'deletedReason': 'deleted',
+        'deletedAt': FieldValue.serverTimestamp(),
+        'deletedBy': _uid,
+      });
+    }
     await _students.doc(id).delete();
     if (m == null) return;
     await logStudentEvents([
@@ -47771,7 +47980,64 @@ class TeacherService {
     return ref.id;
   }
 
+  CollectionReference<Map<String, dynamic>> get _deletedCol {
+    final b = activeBranch.value;
+    final db = FirebaseFirestore.instance;
+    return b.isEmpty
+        ? db.collection('deletedTeachers')
+        : db.collection('branches').doc(b).collection('deletedTeachers');
+  }
+
+  /// The teachers / staff that were deleted (a copy was kept), newest first.
+  Stream<List<Map<String, dynamic>>> watchDeleted() =>
+      _deletedCol.snapshots().map((q) {
+        final l = [
+          for (final d in q.docs) {...d.data(), 'id': d.id}
+        ];
+        l.sort((a, b) {
+          final x = a['deletedAt'], y = b['deletedAt'];
+          if (x is Timestamp && y is Timestamp) return y.compareTo(x);
+          return 0;
+        });
+        return l;
+      });
+
+  /// Puts a deleted teacher / staff member back.
+  Future<void> restore(String id) async {
+    final ref = _deletedCol.doc(id);
+    final d = await ref.get();
+    if (!d.exists) throw Exception('No backup of this person was saved.');
+    final m = Map<String, dynamic>.from(d.data()!);
+    for (final k in ['deletedAt', 'deletedBy']) {
+      m.remove(k);
+    }
+    if ((await _col.doc(id).get()).exists) {
+      await ref.delete();
+      return; // already back
+    }
+    await _col.doc(id).set(m);
+    await ref.delete();
+    try {
+      final back = await _col.doc(id).get();
+      await _ensureUser(id, TeacherInfo.fromDoc(back));
+    } catch (_) {}
+  }
+
   Future<void> delete(String id) async {
+// a copy is kept first, so the person can be restored
+// (Settings > Activity log > Students activity > Deleted teachers)
+    try {
+      final d = await _col.doc(id).get();
+      if (d.exists) {
+        await _deletedCol.doc(id).set({
+          ...?d.data(),
+          'deletedAt': FieldValue.serverTimestamp(),
+          'deletedBy': FirebaseAuth.instance.currentUser?.uid ?? '',
+        });
+      }
+    } catch (e) {
+      throw Exception('Could not keep a backup, so nothing was deleted ($e)');
+    }
     await _col.doc(id).delete();
 // Remove the user entry too, but only while the person never signed in
 // (a real account is kept: it is managed in Settings > Users).
