@@ -27986,6 +27986,8 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
     final st = appSettings.value;
     final out = <_ExamView>[];
     for (final e in data.keys) {
+// only the current / active exam
+      if (st.currentExam.isNotEmpty && e != st.currentExam) continue;
       final open = st.isExamOpen(e);
       if (t.restricted && !open) continue;
       final entry = _cheatOf(e);
@@ -28020,10 +28022,44 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
 
   String _f1(double v) => _fmtMark(double.parse(v.toStringAsFixed(1)));
 
+  /// Tells which exam the Results / Exam attendance tabs are showing.
+  Widget _examBadge() => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: const Color(0xFFE3F2FD),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.assignment_outlined,
+              size: 15, color: Color(0xFF1565C0)),
+          const SizedBox(width: 6),
+          Text('Exam: ${appSettings.value.currentExam}',
+              style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF1565C0))),
+        ]),
+      ),
+    ),
+  );
+
   /// Every register (any section, any date) that has a mark for this
   /// student. Queries one field path, so no extra Firestore index is needed.
-  Future<List<_AttEntry>> _loadAttendance() =>
-      _loadAttendanceOf(widget.student.id);
+  Future<List<_AttEntry>> _loadAttendance() async {
+    final all = await _loadAttendanceOf(widget.student.id);
+    final cur = appSettings.value.currentExam;
+// only the registers of the current / active exam
+    return cur.isEmpty
+        ? all
+        : [
+      for (final e in all)
+        if (e.belongsToExam(cur)) e
+    ];
+  }
 
   DateTime? _parse(String k) {
     try {
@@ -29389,7 +29425,8 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
             ),
           );
           if (views.isEmpty) {
-            final empty = _msg('No results yet for this student.',
+            final empty = _msg(
+                'No results yet for this student in ${appSettings.value.currentExam}.',
                 Icons.emoji_events_outlined);
             if (!_admin) return empty;
             return ListView(
@@ -29406,6 +29443,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
               children: [
+                _examBadge(),
                 if (_admin) addBtn,
                 _overallCard(views),
                 for (var i = 0; i < views.length; i++)
@@ -29431,6 +29469,7 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
       return ListView(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
         children: [
+          _examBadge(),
           if (_admin)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
@@ -29990,9 +30029,11 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
       ),
     ];
     if (shown.isEmpty) {
-      children.add(const Padding(
-        padding: EdgeInsets.all(24),
-        child: Center(child: Text('No attendance records.')),
+      children.add(Padding(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+            child: Text(
+                'No attendance records in ${appSettings.value.currentExam}.')),
       ));
     }
 // Short list: ONE row per day (the subjects of that day are joined).
