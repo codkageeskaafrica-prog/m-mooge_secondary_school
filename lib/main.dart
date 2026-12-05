@@ -667,11 +667,351 @@ Future<void> addYear(String year) async {
   } catch (_) {}
 }
 
+// ---- Edit / delete an academic year (system administrator only) ----------
+
+/// Every collection that lives inside one academic year (see yearCol).
+const List<String> _yearCollections = [
+  'assignmentFiles',
+  'assignments',
+  'attendance',
+  'cheating',
+  'classNumbers',
+  'dailyAttendance',
+  'deletedSections',
+  'deletedStudents',
+  'discipline',
+  'examLayouts',
+  'exams',
+  'expenses',
+  'files',
+  'lessonPlans',
+  'notifications',
+  'payments',
+  'results',
+  'schemesOfWork',
+  'sections',
+  'studentLeaves',
+  'studentLog',
+  'students',
+  'subjectStatus',
+];
+
+/// Deletes every document of a collection (in batches).
+Future<void> _wipeCollection(CollectionReference<Map<String, dynamic>> c) async {
+  while (true) {
+    final snap = await c.limit(400).get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.delete(d.reference);
+    }
+    await b.commit();
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Copies every document of a collection to another place (same ids).
+Future<void> _copyCollection(CollectionReference<Map<String, dynamic>> src,
+    CollectionReference<Map<String, dynamic>> dst) async {
+  DocumentSnapshot<Map<String, dynamic>>? last;
+  while (true) {
+    Query<Map<String, dynamic>> q =
+    src.orderBy(FieldPath.documentId).limit(400);
+    if (last != null) q = q.startAfterDocument(last);
+    final snap = await q.get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.set(dst.doc(d.id), d.data());
+    }
+    await b.commit();
+    last = snap.docs.last;
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Administrator: rename an academic year (2026-2027 -> 2027-2028 ...).
+/// All the data of that year is moved to the new name, for the main school
+/// and for every branch. Renaming the original (base) year only changes its
+/// name: the main school's records stay where they are.
+Future<void> renameYear(String from, String to) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final f = from.trim();
+  final t = to.trim();
+  if (!validYearName(t)) throw Exception('Use the form 2027-2028');
+  if (t == f) return;
+  if (knownYears.value.contains(t)) throw Exception('$t already exists');
+  final db = FirebaseFirestore.instance;
+  final isBase = f == baseYear.value;
+  final branches = await db.collection('branches').get();
+
+  // 1. copy the data to the new name
+  final pairs = <List<DocumentReference<Map<String, dynamic>>>>[
+    if (!isBase) [db.collection('years').doc(f), db.collection('years').doc(t)],
+    for (final b in branches.docs)
+      [
+        b.reference.collection('years').doc(f),
+        b.reference.collection('years').doc(t)
+      ],
+  ];
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _copyCollection(p[0].collection(n), p[1].collection(n));
+    }
+  }
+
+  // 2. the list of years / base year / the school's active year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  final list = <String>{
+    for (final e in (m['list'] is List ? m['list'] as List : const []))
+      if ('$e'.trim().isNotEmpty) '$e'.trim() == f ? t : '$e'.trim(),
+    if (isBase) t,
+  }.toList()
+    ..sort((a, b) => b.compareTo(a));
+  await yearsRef.set({
+    'list': list,
+    if (isBase) 'base': t,
+    if ('${m['active'] ?? ''}'.trim() == f) 'active': t,
+  }, SetOptions(merge: true));
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == f) {
+      await ref.set({'active': t}, SetOptions(merge: true));
+    }
+  }
+
+  // 3. remove the old copy
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(p[0].collection(n));
+    }
+  }
+
+  // 4. the exam heading ("FOR ACADEMIC YEAR ...") follows the new name
+  try {
+    final h = await ExamService().getHeading();
+    if (h.academicYear.trim() == f) {
+      await ExamService().saveHeading(ExamHeading.fromMap({
+        ...h.toMap(),
+        'academicYear': t,
+      }));
+    }
+  } catch (_) {}
+
+  // 5. this device
+  _clearScopeCaches();
+  if (isBase) baseYear.value = t;
+  knownYears.value = [
+    for (final e in knownYears.value) e == f ? t : e,
+  ]..sort((a, b) => b.compareTo(a));
+  if (systemYear.value == f) systemYear.value = t;
+  if (_globalActiveYear == f) _globalActiveYear = t;
+  if (activeYear.value == f) activeYear.value = t;
+}
+
+/// Administrator: delete an academic year and EVERYTHING in it (students,
+/// classes, exams, results, attendance ...) for the main school and every
+/// branch. The original (base) year cannot be deleted.
+Future<void> deleteYear(String year) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final y = year.trim();
+  if (y.isEmpty) return;
+  if (y == baseYear.value) {
+    throw Exception('The original records cannot be deleted. '
+        'You can rename this year instead.');
+  }
+  final db = FirebaseFirestore.instance;
+  final branches = await db.collection('branches').get();
+
+  // 1. nobody may be left working in this year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  if ('${m['active'] ?? ''}'.trim() == y) {
+    await yearsRef.set({'active': ''}, SetOptions(merge: true));
+    _globalActiveYear = '';
+  }
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == y) {
+      await ref.set({'active': ''}, SetOptions(merge: true));
+    }
+  }
+  if (systemYear.value == y) systemYear.value = '';
+  if (activeYear.value == y) {
+    _personalYear = false;
+    _openYear('');
+  }
+
+  // 2. delete the data of the year
+  final holders = <DocumentReference<Map<String, dynamic>>>[
+    db.collection('years').doc(y),
+    for (final b in branches.docs) b.reference.collection('years').doc(y),
+  ];
+  for (final h in holders) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(h.collection(n));
+    }
+  }
+
+  // 3. take it out of the list
+  await yearsRef.set({
+    'list': FieldValue.arrayRemove([y]),
+  }, SetOptions(merge: true));
+  knownYears.value = [
+    for (final e in knownYears.value)
+      if (e != y) e,
+  ];
+}
+
+/// Shows a small "working..." dialog while [job] runs.
+/// Returns null when it worked, otherwise the error text.
+Future<String?> _runYearTask(
+    BuildContext context, String message, Future<void> Function() job) async {
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(children: [
+          const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 3)),
+          const SizedBox(width: 16),
+          Expanded(child: Text(message)),
+        ]),
+      ),
+    ),
+  );
+  String? error;
+  try {
+    await job();
+  } catch (e) {
+    error = '$e'.replaceFirst('Exception: ', '');
+  }
+  if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+  return error;
+}
+
+/// Asks for the new name of a year. Returns null when cancelled.
+Future<String?> _askRenameYear(BuildContext context, String year) async {
+  final ctl = TextEditingController(text: year);
+  String? err;
+  final r = await showDialog<String>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: const Text('Edit academic year'),
+        content: SizedBox(
+          width: 340,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text(
+                'Everything in this year (students, classes, exams, results, '
+                    'attendance ...) keeps its data and moves to the new name.',
+                style: TextStyle(fontSize: 13, color: Colors.black54)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Year name (e.g. 2027-2028)',
+                errorText: err,
+                isDense: true,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final v = ctl.text.trim();
+              if (!validYearName(v)) {
+                setD(() => err = 'Use the form 2027-2028');
+                return;
+              }
+              if (v != year && knownYears.value.contains(v)) {
+                setD(() => err = '$v already exists');
+                return;
+              }
+              Navigator.pop(ctx, v);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return (r == null || r == year) ? null : r;
+}
+
+/// Asks the administrator to confirm deleting a year by typing its name.
+Future<bool> _confirmDeleteYear(BuildContext context, String year) async {
+  final ctl = TextEditingController();
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: Text('Delete $year?'),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                  'This permanently deletes ALL students, classes, exams, '
+                      'results, attendance, discipline and finance records of '
+                      '$year, for every school. It cannot be undone.',
+                  style: TextStyle(
+                      fontSize: 13, color: Theme.of(ctx).colorScheme.error)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                onChanged: (_) => setD(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Type $year to confirm',
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed:
+            ctl.text.trim() == year ? () => Navigator.pop(ctx, true) : null,
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return r == true;
+}
+
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
   await loadYears();
   if (!context.mounted) return;
   final ctl = TextEditingController();
   String? err;
+  String? opErr;
   await showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -696,7 +1036,7 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
               Flexible(
                 child: SingleChildScrollView(
                   child: Column(children: [
-                    for (final y in knownYears.value)
+                    for (final y in knownYears.value.toList())
                       ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
@@ -718,6 +1058,49 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                                   : systemYear.value))
                             'School year',
                         ].join(' · ')),
+                        trailing: (admin && isSystemAdmin)
+                            ? Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                            tooltip: 'Edit year',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit_outlined,
+                                size: 20),
+                            onPressed: () async {
+                              final nv = await _askRenameYear(ctx, y);
+                              if (nv == null || !ctx.mounted) return;
+                              final e = await _runYearTask(
+                                  ctx,
+                                  'Renaming $y to $nv ...',
+                                      () => renameYear(y, nv));
+                              if (!ctx.mounted) return;
+                              if (e != null) {
+                                setD(() => opErr = e);
+                              } else {
+                                setD(() => opErr = null);
+                              }
+                            },
+                          ),
+                          if (y != baseYear.value)
+                            IconButton(
+                              tooltip: 'Delete year',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(Icons.delete_outline,
+                                  size: 20,
+                                  color: Theme.of(ctx).colorScheme.error),
+                              onPressed: () async {
+                                final ok =
+                                await _confirmDeleteYear(ctx, y);
+                                if (!ok || !ctx.mounted) return;
+                                final e = await _runYearTask(
+                                    ctx,
+                                    'Deleting $y ...',
+                                        () => deleteYear(y));
+                                if (!ctx.mounted) return;
+                                setD(() => opErr = e);
+                              },
+                            ),
+                        ])
+                            : null,
                         onTap: () {
                           Navigator.pop(ctx);
                           if (admin) {
@@ -730,6 +1113,14 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   ]),
                 ),
               ),
+              if (opErr != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(opErr!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: Theme.of(ctx).colorScheme.error)),
+                ),
               if (admin) ...[
                 const Divider(),
                 TextField(
