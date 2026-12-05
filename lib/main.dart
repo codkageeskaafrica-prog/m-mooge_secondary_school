@@ -8531,6 +8531,54 @@ class ExamLayoutService {
     }
   }
 
+  /// READ ONLY. The students that are in two (or more) DIFFERENT sections of
+  /// one class (1A-A and 1A-B) in the sections on screen, which are the
+  /// sections of the active exam: the section of every student is the one of
+  /// that exam (the other exams keep their own layout, saved separately).
+  /// Nothing is changed or removed.
+  static Future<List<({String cls, String name, List<String> sections})>>
+  sectionDuplicates() async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.yearCol('students').get());
+    final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
+    // class + person -> (shown name, the sections that have this person)
+    final groups = <String, ({String cls, String name, Set<String> ids})>{};
+    for (final x in stu.docs) {
+      final c = info['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || !c.isSub) continue; // only divided sections
+      final raw = '${x.data()['name'] ?? ''}'.trim();
+      final k = _personKey(raw);
+      if (k.isEmpty) continue;
+      final key = '${c.form}|${c.classKey}|$k';
+      final g = groups.putIfAbsent(
+          key,
+              () => (
+          cls: SectionInfo.code(c.form, c.classKey),
+          name: raw,
+          ids: <String>{}
+          ));
+      g.ids.add(c.id);
+    }
+    final out = <({String cls, String name, List<String> sections})>[
+      for (final g in groups.values)
+        if (g.ids.length > 1) // different sections only
+          (
+          cls: g.cls,
+          name: g.name,
+          sections: ([for (final id in g.ids) info[id]!.fullName]..sort())
+          )
+    ];
+    out.sort((a, b) {
+      final c = a.cls.compareTo(b.cls);
+      return c != 0
+          ? c
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return out;
+  }
+
   /// Finds students that sit TWICE in the same whole class (same form +
   /// class + name). Returns the records that are the extra copies (the copy
   /// with a login / a real student number is the one that is kept). With
@@ -20176,7 +20224,7 @@ class SchoolService {
         throw Exception('${SectionInfo.code(c.form, c.name)} has the same '
             'student more than once (${twice.take(5).join(', ')}'
             '${twice.length > 5 ? ', ...' : ''}). Remove the duplicates '
-            'first (Duplicates button), then divide.');
+            'first (the Duplicates button shows them), then divide.');
       }
     }
 
@@ -23223,14 +23271,16 @@ class _SectionsTools extends StatefulWidget {
 class _SectionsToolsState extends State<_SectionsTools> {
   bool _busy = false;
 
-  /// Removes students that appear twice in the same class (the extra copy
-  /// is first saved in the "deletedStudents" backup collection).
-  Future<void> _fixDuplicates() async {
+  /// Shows the students that are in two different sections of one class (for
+  /// example 1A-A and 1A-B) in the exam on screen. Only shows: nothing is
+  /// changed, and the other exams are not looked at.
+  Future<void> _showDuplicates() async {
     final messenger = ScaffoldMessenger.of(context);
+    final exam = appSettings.value.currentExam;
     setState(() => _busy = true);
-    int n;
+    final List<({String cls, String name, List<String> sections})> list;
     try {
-      n = await ExamLayoutService.removeDuplicateStudents(remove: false);
+      list = await ExamLayoutService.sectionDuplicates();
     } catch (e) {
       if (mounted) setState(() => _busy = false);
       messenger.showSnackBar(SnackBar(
@@ -23238,43 +23288,57 @@ class _SectionsToolsState extends State<_SectionsTools> {
       return;
     }
     if (mounted) setState(() => _busy = false);
-    if (n == 0) {
-      messenger.showSnackBar(
-          const SnackBar(content: Text('No duplicate students found.')));
+    if (!mounted) return;
+    if (list.isEmpty) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('No student of "$exam" is in two sections of a class.')));
       return;
     }
-    if (!mounted) return;
-    final ok = await showDialog<bool>(
+    final byClass = <String, List<({String cls, String name, List<String> sections})>>{};
+    for (final d in list) {
+      (byClass[d.cls] ??= []).add(d);
+    }
+    await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Remove duplicate students?'),
-        content: Text('$n students appear twice in the same class, or in two '
-            'sections of one class (for example 1A-A and 1A-B). One copy '
-            'of each is kept (the one with a login or a student number) and '
-            'the extra copy is removed. The removed copies are saved in the '
-            'backup collection "deletedStudents".'),
+        title: Text('Duplicate students in $exam'),
+        content: SizedBox(
+          width: 440,
+          height: 420,
+          child: ListView(children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                  '${list.length} students are in more than one section of the '
+                      'same class in "$exam". The other exams are not included. '
+                      'Nothing was changed.',
+                  style: const TextStyle(fontSize: 12.5, color: Colors.black54)),
+            ),
+            for (final e in byClass.entries) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 2),
+                child: Text('Class ${e.key} · ${e.value.length}',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w800, fontSize: 13.5)),
+              ),
+              for (final d in e.value)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.content_copy,
+                      size: 18, color: Color(0xFFEF6C00)),
+                  title: Text(d.name),
+                  subtitle: Text('In: ${d.sections.join('  ·  ')}'),
+                ),
+            ],
+          ]),
+        ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text('Remove $n')),
+              onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
         ],
       ),
     );
-    if (ok != true || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      final r = await ExamLayoutService.removeDuplicateStudents(remove: true);
-      messenger.showSnackBar(
-          SnackBar(content: Text('Removed $r duplicate students')));
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(
-          content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _download() async {
@@ -23531,10 +23595,10 @@ class _SectionsToolsState extends State<_SectionsTools> {
       ),
       _BarAction(
         label: 'Duplicates',
-        tooltip: 'Remove students that are twice in a class or in two sections',
+        tooltip: 'Show students that are in two sections of a class (this exam)',
         icon: Icons.content_copy,
         color: const Color(0xFFEF6C00),
-        onTap: _fixDuplicates,
+        onTap: _showDuplicates,
       ),
       _BarAction(
         label: 'Delete all',
