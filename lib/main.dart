@@ -414,13 +414,27 @@ ValueNotifier<List<String>>(const []);
 /// '' = the base year.
 final ValueNotifier<String> systemYear = ValueNotifier<String>('');
 
+/// The school year of the main school (settings/years.active). Every other
+/// school keeps its own in branches/<id>/settings/year.
+String _globalActiveYear = '';
+StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _branchYearSub;
+
 /// True when this person picked a year for themselves only (they do not
 /// follow the school's year until they pick it again).
 bool _personalYear = false;
 String _yearUid = '';
 
 /// True only for the administrator. Every system-wide switch checks this.
-bool get isSystemAdmin => teacherScope.value.isAdmin;
+/// The administrator of the whole system: the ONLY person who manages the
+/// schools themselves (add / remove / switch schools, branch admins, the
+/// shared sign-in page).
+bool get isSystemAdmin =>
+    teacherScope.value.isAdmin && !teacherScope.value.isBranchAdmin;
+
+/// The administrator of the school that is open: the system administrator, or
+/// that school's branch admin. Everything that belongs to ONE school (active
+/// exam, released forms, the school's year, settings, users) checks this.
+bool get isSchoolAdmin => teacherScope.value.isAdmin;
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _yearSub;
 
 /// The year shown on screen.
@@ -428,11 +442,40 @@ String get shownYear =>
     activeYear.value.isNotEmpty ? activeYear.value : baseYear.value;
 
 extension YearScope on FirebaseFirestore {
-  /// A collection that belongs to one academic year.
+  /// A collection that belongs to one school and one academic year.
+  /// Main school: the original collections (years/<year>/<name> for other
+  /// years). Any other school: branches/<id>/years/<year>/<name>.
   CollectionReference<Map<String, dynamic>> yearCol(String name) {
     final y = activeYear.value;
+    final b = activeBranch.value;
+    if (b.isNotEmpty) {
+      final yy = y.isNotEmpty
+          ? y
+          : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+      return collection('branches')
+          .doc(b)
+          .collection('years')
+          .doc(yy)
+          .collection(name);
+    }
     if (y.isEmpty || y == baseYear.value) return collection(name);
     return collection('years').doc(y).collection(name);
+  }
+
+  /// The teachers / staff of the school that is open (teachers for the main
+  /// school, branches/<id>/teachers for any other).
+  CollectionReference<Map<String, dynamic>> get teachersCol {
+    final b = activeBranch.value;
+    if (b.isEmpty) return collection('teachers');
+    return collection('branches').doc(b).collection('teachers');
+  }
+
+  /// A settings document that belongs to one school (settings/<name> for the
+  /// main school, branches/<id>/settings/<name> for any other).
+  DocumentReference<Map<String, dynamic>> settingsDoc(String name) {
+    final b = activeBranch.value;
+    if (b.isEmpty) return collection('settings').doc(name);
+    return collection('branches').doc(b).collection('settings').doc(name);
   }
 }
 
@@ -470,7 +513,8 @@ Future<void> loadYears() async {
       ..sort((a, b) => b.compareTo(a));
     baseYear.value = base;
     knownYears.value = list;
-    systemYear.value = '${m['active'] ?? ''}'.trim();
+    _globalActiveYear = '${m['active'] ?? ''}'.trim();
+    if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
   } catch (_) {
     if (baseYear.value.isEmpty) {
       baseYear.value = (await ExamService().getHeading().catchError(
@@ -526,7 +570,8 @@ Future<void> startYearSync() async {
         ..sort((a, c) => c.compareTo(a));
       knownYears.value = l;
     }
-    systemYear.value = '${m['active'] ?? ''}'.trim();
+    _globalActiveYear = '${m['active'] ?? ''}'.trim();
+    if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
     _applySystemYear();
   }, onError: (_) {});
 }
@@ -537,24 +582,33 @@ void _applySystemYear() {
   _openYear(sys.isEmpty || sys == baseYear.value ? '' : sys);
 }
 
-/// Administrator: change the year for the whole school.
+/// Administrator: change the year for the whole school that is open (the
+/// main school, or one branch - each school has its own school year).
 Future<void> setSchoolYear(String year) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
+  final val = y == baseYear.value ? '' : y;
   _personalYear = false;
-  systemYear.value = y == baseYear.value ? '' : y;
-  _openYear(systemYear.value);
+  systemYear.value = val;
+  _openYear(val);
   try {
-    await FirebaseFirestore.instance.collection('settings').doc('years').set({
-      'base': baseYear.value,
-      'active': y == baseYear.value ? '' : y,
-    }, SetOptions(merge: true));
+    if (activeBranch.value.isEmpty) {
+      _globalActiveYear = val;
+      await FirebaseFirestore.instance.collection('settings').doc('years').set({
+        'base': baseYear.value,
+        'active': val,
+      }, SetOptions(merge: true));
+    } else {
+      await FirebaseFirestore.instance
+          .settingsDoc('year')
+          .set({'active': val}, SetOptions(merge: true));
+    }
   } catch (_) {}
 }
 
 /// Everybody else: look at another year on this screen only.
 void switchMyYear(String year) {
-  if (isSystemAdmin) return; // the administrator uses setSchoolYear
+  if (isSchoolAdmin) return; // the administrator uses setSchoolYear
   final y = year.trim();
   final next = (y == baseYear.value) ? '' : y;
   _personalYear = next != systemYear.value;
@@ -592,15 +646,13 @@ Future<String> _loadMyYear(String uid) async {
 /// Open another academic year: everything on screen reloads from that year.
 void _openYear(String next) {
   if (next == activeYear.value) return;
-  ResultService.resetYearCaches();
-  SchoolService.sectionFormById.clear();
-  _AcademicStore.cache.clear();
+  _clearScopeCaches();
   activeYear.value = next;
 }
 
 /// Adds a new year to the list (and remembers it for everyone).
 Future<void> addYear(String year) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   if (!validYearName(y)) return;
   if (!knownYears.value.contains(y)) {
@@ -615,11 +667,452 @@ Future<void> addYear(String year) async {
   } catch (_) {}
 }
 
+// ---- Edit / delete an academic year (system administrator only) ----------
+
+/// Every collection that lives inside one academic year (see yearCol).
+const List<String> _yearCollections = [
+  'assignmentFiles',
+  'assignments',
+  'attendance',
+  'cheating',
+  'classNumbers',
+  'dailyAttendance',
+  'deletedSections',
+  'deletedStudents',
+  'discipline',
+  'examLayouts',
+  'exams',
+  'expenses',
+  'files',
+  'lessonPlans',
+  'notifications',
+  'payments',
+  'results',
+  'schemesOfWork',
+  'sections',
+  'studentLeaves',
+  'studentLog',
+  'students',
+  'subjectStatus',
+];
+
+/// Deletes every document of a collection (in batches).
+Future<void> _wipeCollection(CollectionReference<Map<String, dynamic>> c) async {
+  while (true) {
+    final snap = await c.limit(400).get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.delete(d.reference);
+    }
+    await b.commit();
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Copies every document of a collection to another place (same ids).
+Future<void> _copyCollection(CollectionReference<Map<String, dynamic>> src,
+    CollectionReference<Map<String, dynamic>> dst) async {
+  DocumentSnapshot<Map<String, dynamic>>? last;
+  while (true) {
+    Query<Map<String, dynamic>> q =
+    src.orderBy(FieldPath.documentId).limit(400);
+    if (last != null) q = q.startAfterDocument(last);
+    final snap = await q.get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.set(dst.doc(d.id), d.data());
+    }
+    await b.commit();
+    last = snap.docs.last;
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Administrator: rename an academic year (2026-2027 -> 2027-2028 ...).
+/// All the data of that year is moved to the new name, for the main school
+/// and for every branch. Renaming the original (base) year only changes its
+/// name: the main school's records stay where they are.
+Future<void> renameYear(String from, String to) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final f = from.trim();
+  final t = to.trim();
+  if (!validYearName(t)) throw Exception('Use the form 2027-2028');
+  if (t == f) return;
+  if (knownYears.value.contains(t)) throw Exception('$t already exists');
+  final db = FirebaseFirestore.instance;
+  final isBase = f == baseYear.value;
+  final branches = await db.collection('branches').get();
+
+  // 1. copy the data to the new name
+  final pairs = <List<DocumentReference<Map<String, dynamic>>>>[
+    if (!isBase) [db.collection('years').doc(f), db.collection('years').doc(t)],
+    for (final b in branches.docs)
+      [
+        b.reference.collection('years').doc(f),
+        b.reference.collection('years').doc(t)
+      ],
+  ];
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _copyCollection(p[0].collection(n), p[1].collection(n));
+    }
+  }
+
+  // 2. the list of years / base year / the school's active year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  final list = <String>{
+    for (final e in (m['list'] is List ? m['list'] as List : const []))
+      if ('$e'.trim().isNotEmpty) '$e'.trim() == f ? t : '$e'.trim(),
+    if (isBase) t,
+  }.toList()
+    ..sort((a, b) => b.compareTo(a));
+  await yearsRef.set({
+    'list': list,
+    if (isBase) 'base': t,
+    if ('${m['active'] ?? ''}'.trim() == f) 'active': t,
+  }, SetOptions(merge: true));
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == f) {
+      await ref.set({'active': t}, SetOptions(merge: true));
+    }
+  }
+
+  // 3. remove the old copy
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(p[0].collection(n));
+    }
+  }
+
+  // 4. the exam heading ("FOR ACADEMIC YEAR ...") follows the new name
+  try {
+    final h = await ExamService().getHeading();
+    if (h.academicYear.trim() == f) {
+      await ExamService().saveHeading(ExamHeading.fromMap({
+        ...h.toMap(),
+        'academicYear': t,
+      }));
+    }
+  } catch (_) {}
+
+  // 5. this device
+  _clearScopeCaches();
+  if (isBase) baseYear.value = t;
+  knownYears.value = [
+    for (final e in knownYears.value) e == f ? t : e,
+  ]..sort((a, b) => b.compareTo(a));
+  if (systemYear.value == f) systemYear.value = t;
+  if (_globalActiveYear == f) _globalActiveYear = t;
+  if (activeYear.value == f) activeYear.value = t;
+}
+
+/// Administrator: delete an academic year and EVERYTHING in it (students,
+/// classes, exams, results, attendance ...) for the main school and every
+/// branch. The original (base) year cannot be deleted.
+Future<void> deleteYear(String year) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final y = year.trim();
+  if (y.isEmpty) return;
+  if (y == baseYear.value) {
+    throw Exception('The original records cannot be deleted. '
+        'You can rename this year instead.');
+  }
+  final db = FirebaseFirestore.instance;
+  final branches = await db.collection('branches').get();
+
+  // 1. nobody may be left working in this year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  if ('${m['active'] ?? ''}'.trim() == y) {
+    await yearsRef.set({'active': ''}, SetOptions(merge: true));
+    _globalActiveYear = '';
+  }
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == y) {
+      await ref.set({'active': ''}, SetOptions(merge: true));
+    }
+  }
+  if (systemYear.value == y) systemYear.value = '';
+  if (activeYear.value == y) {
+    _personalYear = false;
+    _openYear('');
+  }
+
+  // 2. delete the data of the year
+  final holders = <DocumentReference<Map<String, dynamic>>>[
+    db.collection('years').doc(y),
+    for (final b in branches.docs) b.reference.collection('years').doc(y),
+  ];
+  for (final h in holders) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(h.collection(n));
+    }
+  }
+
+  // 3. take it out of the list
+  await yearsRef.set({
+    'list': FieldValue.arrayRemove([y]),
+  }, SetOptions(merge: true));
+  knownYears.value = [
+    for (final e in knownYears.value)
+      if (e != y) e,
+  ];
+}
+
+/// Shows a small "working..." dialog while [job] runs.
+/// Returns null when it worked, otherwise the error text.
+Future<String?> _runYearTask(
+    BuildContext context, String message, Future<void> Function() job) async {
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(children: [
+          const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 3)),
+          const SizedBox(width: 16),
+          Expanded(child: Text(message)),
+        ]),
+      ),
+    ),
+  );
+  String? error;
+  try {
+    await job();
+  } catch (e) {
+    error = '$e'.replaceFirst('Exception: ', '');
+  }
+  if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+  return error;
+}
+
+/// Asks for the new name of a year. Returns null when cancelled.
+Future<String?> _askRenameYear(BuildContext context, String year) async {
+  final ctl = TextEditingController(text: year);
+  String? err;
+  final r = await showDialog<String>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: const Text('Edit academic year'),
+        content: SizedBox(
+          width: 340,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text(
+                'Everything in this year (students, classes, exams, results, '
+                    'attendance ...) keeps its data and moves to the new name.',
+                style: TextStyle(fontSize: 13, color: Colors.black54)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Year name (e.g. 2027-2028)',
+                errorText: err,
+                isDense: true,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final v = ctl.text.trim();
+              if (!validYearName(v)) {
+                setD(() => err = 'Use the form 2027-2028');
+                return;
+              }
+              if (v != year && knownYears.value.contains(v)) {
+                setD(() => err = '$v already exists');
+                return;
+              }
+              Navigator.pop(ctx, v);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return (r == null || r == year) ? null : r;
+}
+
+/// Asks the administrator to confirm deleting a year by typing its name.
+Future<bool> _confirmDeleteYear(BuildContext context, String year) async {
+  final ctl = TextEditingController();
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: Text('Delete $year?'),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                  'This permanently deletes ALL students, classes, exams, '
+                      'results, attendance, discipline and finance records of '
+                      '$year, for every school. It cannot be undone.',
+                  style: TextStyle(
+                      fontSize: 13, color: Theme.of(ctx).colorScheme.error)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                onChanged: (_) => setD(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Type $year to confirm',
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed:
+            ctl.text.trim() == year ? () => Navigator.pop(ctx, true) : null,
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return r == true;
+}
+
+// ---- Carry the classes and students into another year --------------------
+
+/// A collection of the school that is open, for ANY year (yearCol only
+/// knows the year on screen).
+CollectionReference<Map<String, dynamic>> _colOfYear(String year, String name) {
+  final db = FirebaseFirestore.instance;
+  final b = activeBranch.value;
+  if (b.isNotEmpty) {
+    final yy = year.isNotEmpty
+        ? year
+        : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+    return db.collection('branches').doc(b).collection('years').doc(yy)
+        .collection(name);
+  }
+  if (year.isEmpty || year == baseYear.value) return db.collection(name);
+  return db.collection('years').doc(year).collection(name);
+}
+
+/// Copies the classes and the students of [from] into [to] (same ids, so
+/// accounts and fee settings stay linked). Nothing is copied when [to]
+/// already has classes. Returns the number of classes copied.
+Future<int> copyYearSetup(String from, String to) async {
+  if (!isSchoolAdmin) throw Exception('Only the administrator can do this');
+  if (from.isEmpty || to.isEmpty || from == to) return 0;
+  final target = await _colOfYear(to, 'sections').limit(1).get();
+  if (target.docs.isNotEmpty) {
+    throw Exception('$to already has classes.');
+  }
+  final n = (await _colOfYear(from, 'sections').get()).docs.length;
+  await _copyCollection(_colOfYear(from, 'sections'), _colOfYear(to, 'sections'));
+  await _copyCollection(_colOfYear(from, 'students'), _colOfYear(to, 'students'));
+  _clearScopeCaches();
+  return n;
+}
+
+/// Asks which year to copy the classes and students from, into the year on
+/// screen.
+Future<void> offerCopyYear(BuildContext context) async {
+  final to = shownYear;
+  final others = [for (final y in knownYears.value) if (y != to) y];
+  if (others.isEmpty) return;
+  final from = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text('Copy into $to'),
+      content: SizedBox(
+        width: 320,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text(
+              'The classes and the students of the year you pick are copied '
+                  'here, so fees, attendance and exams can start. Nothing is '
+                  'changed in the other year.',
+              style: TextStyle(fontSize: 13, color: Colors.black54)),
+          const SizedBox(height: 8),
+          for (final y in others)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.copy_all_outlined),
+              title: Text('From $y'),
+              onTap: () => Navigator.pop(ctx, y),
+            ),
+        ]),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+      ],
+    ),
+  );
+  if (from == null || !context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final e = await _runYearTask(
+      context, 'Copying classes and students ...', () async {
+    await copyYearSetup(from, to);
+  });
+  messenger.showSnackBar(SnackBar(
+      content: Text(e ?? 'Classes and students copied from $from')));
+}
+
+/// Shown instead of the classes when the year on screen has none yet.
+Widget _emptyYearView(BuildContext context) {
+  return Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text('There are no classes in ${shownYear.isEmpty ? 'this year' : shownYear} yet.',
+            textAlign: TextAlign.center),
+        if (isSchoolAdmin && knownYears.value.length > 1) ...[
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: () => offerCopyYear(context),
+            icon: const Icon(Icons.copy_all_outlined),
+            label: const Text('Copy classes and students from another year'),
+          ),
+        ],
+      ]),
+    ),
+  );
+}
+
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
   await loadYears();
   if (!context.mounted) return;
   final ctl = TextEditingController();
   String? err;
+  String? opErr;
   await showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -644,7 +1137,7 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
               Flexible(
                 child: SingleChildScrollView(
                   child: Column(children: [
-                    for (final y in knownYears.value)
+                    for (final y in knownYears.value.toList())
                       ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
@@ -666,6 +1159,49 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                                   : systemYear.value))
                             'School year',
                         ].join(' · ')),
+                        trailing: (admin && isSystemAdmin)
+                            ? Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                            tooltip: 'Edit year',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit_outlined,
+                                size: 20),
+                            onPressed: () async {
+                              final nv = await _askRenameYear(ctx, y);
+                              if (nv == null || !ctx.mounted) return;
+                              final e = await _runYearTask(
+                                  ctx,
+                                  'Renaming $y to $nv ...',
+                                      () => renameYear(y, nv));
+                              if (!ctx.mounted) return;
+                              if (e != null) {
+                                setD(() => opErr = e);
+                              } else {
+                                setD(() => opErr = null);
+                              }
+                            },
+                          ),
+                          if (y != baseYear.value)
+                            IconButton(
+                              tooltip: 'Delete year',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(Icons.delete_outline,
+                                  size: 20,
+                                  color: Theme.of(ctx).colorScheme.error),
+                              onPressed: () async {
+                                final ok =
+                                await _confirmDeleteYear(ctx, y);
+                                if (!ok || !ctx.mounted) return;
+                                final e = await _runYearTask(
+                                    ctx,
+                                    'Deleting $y ...',
+                                        () => deleteYear(y));
+                                if (!ctx.mounted) return;
+                                setD(() => opErr = e);
+                              },
+                            ),
+                        ])
+                            : null,
                         onTap: () {
                           Navigator.pop(ctx);
                           if (admin) {
@@ -678,12 +1214,23 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   ]),
                 ),
               ),
+              if (opErr != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(opErr!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: Theme.of(ctx).colorScheme.error)),
+                ),
               if (admin) ...[
                 const Divider(),
                 TextField(
                   controller: ctl,
                   decoration: InputDecoration(
                     labelText: 'Open a new year (e.g. 2027-2028)',
+                    helperText:
+                    'Classes and students of $shownYear are copied to it',
+                    helperMaxLines: 2,
                     errorText: err,
                     isDense: true,
                     border: const OutlineInputBorder(),
@@ -705,7 +1252,13 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   setD(() => err = 'Use the form 2027-2028');
                   return;
                 }
+                final from = shownYear;
                 await addYear(y);
+                // the new year starts with the classes and students of the
+                // year being left, so finance, attendance ... work at once
+                try {
+                  await copyYearSetup(from, y);
+                } catch (_) {}
                 if (ctx.mounted) Navigator.pop(ctx);
                 await setSchoolYear(y);
               },
@@ -716,6 +1269,2098 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
     ),
   );
   ctl.dispose();
+}
+
+// ======================= SCHOOLS / BRANCHES =======================
+// One app can run several schools (branches). Every school has its own
+// students, classes, exams, results, attendance, discipline, finance ...
+// plus its own letterhead, logo and settings. The school that existed before
+// branches were added is the "Main school": it keeps living in the original
+// collections, so nothing old is moved or lost. Every other school is stored
+// under  branches/<id>/  (its years: branches/<id>/years/<year>/<collection>,
+// its settings: branches/<id>/settings/<doc>).
+// User accounts and the teachers list are shared by all schools.
+// The administrator can open any school; everybody else works in the school
+// the administrator gave them (users/{uid}.branch, set in the Schools dialog).
+
+class SchoolBranch {
+  final String id, name;
+  const SchoolBranch(this.id, this.name);
+}
+
+/// '' = the main school (the original collections). Changing it rebuilds the app.
+final ValueNotifier<String> activeBranch = ValueNotifier<String>('');
+
+/// The name shown for the main school.
+final ValueNotifier<String> mainSchoolName =
+ValueNotifier<String>('Main school');
+
+/// The other schools (the main school is not in this list).
+final ValueNotifier<List<SchoolBranch>> knownBranches =
+ValueNotifier<List<SchoolBranch>>(const []);
+
+/// False until the school of the signed-in person is known, so a screen never
+/// flashes the data of the wrong school.
+final ValueNotifier<bool> branchReady = ValueNotifier<bool>(false);
+
+String _branchUid = '';
+bool _meAdmin = false;
+String _meBranch = ''; // the school an administrator assigned to this person
+/// Every school this person may open ('' = the main school). One entry for
+/// most people; an administrator can give a person several schools.
+final ValueNotifier<List<String>> myBranches =
+ValueNotifier<List<String>>(const []);
+String _adoptedBranch = ''; // school taken from the person's teacher record
+String _meViewBranch = ''; // the school an administrator is looking at
+StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _branchListSub;
+StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _myBranchSub;
+
+/// The name of the school shown on screen.
+String get shownBranchName {
+  final id = activeBranch.value;
+  if (id.isEmpty) return mainSchoolName.value;
+  for (final b in knownBranches.value) {
+    if (b.id == id) return b.name;
+  }
+  return mainSchoolName.value;
+}
+
+void _applyBranchDoc(Map<String, dynamic> m) {
+  final mn = '${m['mainName'] ?? ''}'.trim();
+  mainSchoolName.value = mn.isEmpty ? 'Main school' : mn;
+  final l = <SchoolBranch>[];
+  final raw = m['list'];
+  if (raw is List) {
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final id = '${e['id'] ?? ''}'.trim();
+      final name = '${e['name'] ?? ''}'.trim();
+      if (id.isNotEmpty && name.isNotEmpty) l.add(SchoolBranch(id, name));
+    }
+  }
+  knownBranches.value = l;
+}
+
+Future<void> loadBranches() async {
+  try {
+    final d = await FirebaseFirestore.instance
+        .collection('settings')
+        .doc('branches')
+        .get();
+    _applyBranchDoc(d.data() ?? {});
+  } catch (_) {} // rules not updated yet: the app simply stays single-school
+}
+
+/// Works out which school this person opens: the administrator opens the one
+/// they picked last, everybody else the one they were assigned.
+void _resolveBranch() {
+  final String want;
+  if (_meAdmin) {
+    want = _meViewBranch;
+  } else if (myBranches.value.length > 1) {
+    // several schools: the one picked last, else the first one
+    want = myBranches.value.contains(_meViewBranch)
+        ? _meViewBranch
+        : myBranches.value.first;
+  } else {
+    want = _meBranch;
+  }
+  _openBranch(knownBranches.value.any((b) => b.id == want) ? want : '');
+}
+
+/// The schools saved on a person's profile (`branches`, with `branch` as the
+/// first / main one). Old profiles only have `branch`.
+List<String> _branchesOfProfile(Map<String, dynamic>? m) {
+  final out = <String>[];
+  final raw = m?['branches'];
+  if (raw is List) {
+    for (final e in raw) {
+      var id = '$e'.trim();
+      if (id == _mainKey) id = '';
+      if (!out.contains(id)) out.add(id);
+    }
+  }
+  if (out.isEmpty) out.add('${m?['branch'] ?? ''}'.trim());
+  return out;
+}
+
+/// A teacher / staff account that has no school saved yet (never assigned by
+/// an administrator) takes the school its teacher record was added to, so the
+/// person opens the right school on every device.
+Future<void> _adoptBranchFromTeacherRecord(
+    String uid, Map<String, dynamic>? m) async {
+  if (m == null || m.containsKey('branch')) return;
+  final role = '${m['role'] ?? 'teacher'}';
+  if (role == 'admin' || role == 'student') return;
+  final mail = '${m['email'] ?? FirebaseAuth.instance.currentUser?.email ?? ''}'
+      .trim();
+  if (mail.isEmpty) return;
+  final found = await findTeacherByEmailAnywhere(mail);
+  final id = found?.$2 ?? '';
+  if (id.isEmpty) return;
+  _adoptedBranch = id;
+  _meBranch = id;
+  myBranches.value = [id];
+  try {
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .set({'branch': id}, SetOptions(merge: true));
+  } catch (_) {} // not allowed to save: it still works for this session
+}
+
+/// Called when the home screen opens. Finds the school of the signed-in
+/// person and keeps following the list of schools and the person's own
+/// assignment live.
+Future<void> startBranchSync() async {
+  final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+  if (uid.isEmpty) return;
+  if (uid == _branchUid && branchReady.value) return; // already running
+  _branchUid = uid;
+  try {
+    await loadBranches();
+    final me =
+    await FirebaseFirestore.instance.collection('users').doc(uid).get();
+    final m = me.data();
+    _meAdmin = m == null || m['role'] == 'admin';
+    _meBranch = '${m?['branch'] ?? ''}'.trim();
+    myBranches.value = _branchesOfProfile(m);
+    _meViewBranch = '${m?['viewBranch'] ?? ''}'.trim();
+    if (!_meAdmin && _meBranch.isEmpty) {
+      try {
+        await _adoptBranchFromTeacherRecord(uid, m);
+      } catch (_) {}
+    }
+    _resolveBranch();
+  } catch (_) {
+    // could not be read: stay in the main school
+  } finally {
+    branchReady.value = true;
+  }
+  await _branchListSub?.cancel();
+  _branchListSub = FirebaseFirestore.instance
+      .collection('settings')
+      .doc('branches')
+      .snapshots()
+      .listen((d) {
+    _applyBranchDoc(d.data() ?? {});
+    _resolveBranch();
+  }, onError: (_) {});
+  await _myBranchSub?.cancel();
+  _myBranchSub = FirebaseFirestore.instance
+      .collection('users')
+      .doc(uid)
+      .snapshots()
+      .listen((d) {
+    final m = d.data();
+    _meAdmin = m == null || m['role'] == 'admin';
+    _meBranch = '${m?['branch'] ?? ''}'.trim();
+    myBranches.value = _branchesOfProfile(m);
+    if (_meBranch.isEmpty &&
+        _adoptedBranch.isNotEmpty &&
+        !(m?.containsKey('branch') ?? false)) {
+      _meBranch = _adoptedBranch;
+    }
+    // an administrator's own choice is kept locally once it is made
+    if (m != null && _meViewBranch.isEmpty) {
+      _meViewBranch = '${m['viewBranch'] ?? ''}'.trim();
+    }
+    _resolveBranch();
+  }, onError: (_) {});
+}
+
+/// Called when somebody signs out: forget the school that was open.
+void resetBranchSession() {
+  _branchListSub?.cancel();
+  _branchListSub = null;
+  _myBranchSub?.cancel();
+  _myBranchSub = null;
+  _branchUid = '';
+  _meAdmin = false;
+  _meBranch = '';
+  myBranches.value = const [];
+  _adoptedBranch = '';
+  _meViewBranch = '';
+  branchReady.value = false;
+  if (activeBranch.value.isNotEmpty) {
+    _clearScopeCaches();
+    activeBranch.value = '';
+    schoolLogo.restart();
+    _watchBranchYear();
+  }
+}
+
+/// Open another school: everything on screen reloads from that school.
+void _openBranch(String next) {
+  if (next == activeBranch.value) return;
+  _clearScopeCaches();
+  activeBranch.value = next;
+  appSettings.restart();
+  schoolLogo.restart();
+  _watchBranchYear();
+}
+
+/// Follows the school year of the school that is open.
+void _watchBranchYear() {
+  _branchYearSub?.cancel();
+  _branchYearSub = null;
+  if (activeBranch.value.isEmpty) {
+    systemYear.value = _globalActiveYear;
+    _applySystemYear();
+    return;
+  }
+  systemYear.value = '';
+  _applySystemYear();
+  _branchYearSub =
+      FirebaseFirestore.instance.settingsDoc('year').snapshots().listen((d) {
+        systemYear.value = '${d.data()?['active'] ?? ''}'.trim();
+        _applySystemYear();
+      }, onError: (_) {});
+}
+
+void _clearScopeCaches() {
+  ResultService.resetYearCaches();
+  SchoolService.sectionFormById.clear();
+  _AcademicStore.cache.clear();
+}
+
+/// Administrator: look at / work in another school. Remembered on the
+/// administrator's own profile.
+Future<void> switchMyBranch(String id) async {
+  if (!isSystemAdmin && !myBranches.value.contains(id)) return;
+  _meViewBranch = id;
+  _resolveBranch();
+  final uid = FirebaseAuth.instance.currentUser?.uid;
+  if (uid == null) return;
+  try {
+    await FirebaseFirestore.instance.collection('users').doc(uid).set({
+      'viewBranch': id.isEmpty ? FieldValue.delete() : id,
+    }, SetOptions(merge: true));
+  } catch (_) {} // not saved: it still works for this session
+}
+
+Future<void> _saveBranchList(List<SchoolBranch> l, {String? mainName}) =>
+    FirebaseFirestore.instance.collection('settings').doc('branches').set({
+      'list': [
+        for (final b in l) {'id': b.id, 'name': b.name}
+      ],
+      if (mainName != null) 'mainName': mainName,
+    }, SetOptions(merge: true));
+
+String? _validBranchName(String raw, {String? ignoreId}) {
+  final name = raw.trim();
+  if (name.isEmpty) return 'Enter a name.';
+  if (name.length > 40) return 'Use at most 40 characters.';
+  final lower = name.toLowerCase();
+  if (ignoreId != '' && lower == mainSchoolName.value.toLowerCase()) {
+    return '"$name" already exists.';
+  }
+  for (final b in knownBranches.value) {
+    if (b.id != ignoreId && b.name.toLowerCase() == lower) {
+      return '"$name" already exists.';
+    }
+  }
+  return null;
+}
+
+/// Adds a school. Returns null when it worked, otherwise the reason it did
+/// not. With [copySettings] the new school starts with the main school's
+/// subjects, classes, grades, access and discipline lists (nothing else).
+Future<String?> addBranch(String rawName, {bool copySettings = true}) async {
+  if (!isSystemAdmin) return 'Only the administrator can add a school.';
+  final bad = _validBranchName(rawName);
+  if (bad != null) return bad;
+  final name = rawName.trim();
+  final id = 'b${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
+  final next = [...knownBranches.value, SchoolBranch(id, name)];
+  try {
+    final db = FirebaseFirestore.instance;
+    final settings = db.collection('branches').doc(id).collection('settings');
+    var appDone = false;
+    if (copySettings) {
+      for (final n in const ['app', 'discipline']) {
+        final src = await db.collection('settings').doc(n).get();
+        final m = Map<String, dynamic>.from(src.data() ?? {});
+        if (n == 'app') m['appName'] = name;
+        if (m.isEmpty) continue;
+        await settings.doc(n).set(m);
+        if (n == 'app') appDone = true;
+      }
+    }
+    if (!appDone) await settings.doc('app').set({'appName': name});
+    await _saveBranchList(next);
+  } catch (e) {
+    return 'Could not save the school: $e';
+  }
+  knownBranches.value = next;
+  return null;
+}
+
+/// Renames a school ([id] '' = the main school). null = worked.
+Future<String?> renameBranch(String id, String rawName) async {
+  if (!isSystemAdmin) return 'Only the administrator can rename a school.';
+  final bad = _validBranchName(rawName, ignoreId: id);
+  if (bad != null) return bad;
+  final name = rawName.trim();
+  try {
+    if (id.isEmpty) {
+      await _saveBranchList(knownBranches.value, mainName: name);
+      mainSchoolName.value = name;
+    } else {
+      final next = [
+        for (final b in knownBranches.value)
+          b.id == id ? SchoolBranch(id, name) : b
+      ];
+      await _saveBranchList(next);
+      knownBranches.value = next;
+    }
+  } catch (e) {
+    return 'Could not save the name: $e';
+  }
+  return null;
+}
+
+/// Takes a school out of the list. Its records are NOT deleted from the
+/// database, but nobody can open it from the app any more.
+Future<String?> removeBranch(String id) async {
+  if (!isSystemAdmin || id.isEmpty) return 'This school cannot be removed.';
+  try {
+    if (activeBranch.value == id) await switchMyBranch('');
+    final db = FirebaseFirestore.instance;
+    final us = await db.collection('users').get();
+    final hit = [
+      for (final d in us.docs)
+        if ('${d.data()['branch'] ?? ''}'.trim() == id ||
+            (d.data()['branches'] is List &&
+                (d.data()['branches'] as List).contains(id)))
+          d
+    ];
+    for (var i = 0; i < hit.length; i += 400) {
+      final b = db.batch();
+      for (final d in hit.skip(i).take(400)) {
+        final rest = [
+          for (final x in _branchesOfProfile(d.data()))
+            if (x != id) x
+        ];
+        if (rest.isEmpty) {
+          b.update(d.reference, {
+            'branch': FieldValue.delete(),
+            'branches': FieldValue.delete(),
+            'branchAdmin': FieldValue.delete(),
+          });
+        } else {
+          b.update(d.reference, {
+            'branch': rest.first,
+            'branches': [for (final x in rest) x.isEmpty ? _mainKey : x],
+            if (rest.first.isEmpty) 'branchAdmin': FieldValue.delete(),
+          });
+        }
+      }
+      await b.commit();
+    }
+    final next = [
+      for (final b in knownBranches.value)
+        if (b.id != id) b
+    ];
+    await _saveBranchList(next);
+    knownBranches.value = next;
+  } catch (e) {
+    return 'Could not remove the school: $e';
+  }
+  return null;
+}
+
+/// Gives a person (not an administrator) to a school ('' = the main school).
+Future<void> setUserBranch(String uid, String id) async {
+  if (!isSystemAdmin) return;
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    // '' = the main school (kept, so it is not mistaken for "never assigned")
+    'branch': id,
+    'branches': [id.isEmpty ? _mainKey : id],
+    // the main school has the (system) administrator, not a branch admin
+    if (id.isEmpty) 'branchAdmin': FieldValue.delete(),
+  }, SetOptions(merge: true));
+}
+
+/// Marker saved in `branches` for the main school (an empty text in a list
+/// is easy to lose).
+const _mainKey = '_main';
+
+/// Gives a person (not an administrator) to one OR MANY schools ('' = the main
+/// school). The first one is the main school of the person (`branch`).
+Future<void> setUserBranches(String uid, List<String> ids) async {
+  if (!isSystemAdmin) return;
+  final list = ids.isEmpty ? <String>[''] : [...ids];
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branches': [for (final i in list) i.isEmpty ? _mainKey : i],
+    'branch': list.first,
+    // only the main school (no branch) has no branch admin
+    if (list.length == 1 && list.first.isEmpty)
+      'branchAdmin': FieldValue.delete(),
+  }, SetOptions(merge: true));
+}
+
+/// Sets the account type of a person (e.g. 'teacher' for teacher / staff).
+Future<void> setUserRole(String uid, String role) async {
+  if (!isSystemAdmin) return;
+  await FirebaseFirestore.instance
+      .collection('users')
+      .doc(uid)
+      .set({'role': role}, SetOptions(merge: true));
+}
+
+/// True when this account belongs to the school that is open (accounts that
+/// were never assigned to a school belong to the main school).
+bool _userInOpenSchool(Map<String, dynamic> m) =>
+    _userBranches(m, knownBranches.value).contains(activeBranch.value);
+
+/// Makes a person the administrator of the school they are assigned to (or
+/// takes it away again).
+Future<void> setUserBranchAdmin(String uid, bool on) async {
+  if (!isSystemAdmin) return;
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branchAdmin': on ? true : FieldValue.delete(),
+  }, SetOptions(merge: true));
+}
+
+/// Makes an existing person the administrator of [id] (moves them to that
+/// school if they were in another one).
+Future<void> assignBranchAdmin(String uid, String id) async {
+  if (!isSystemAdmin || id.isEmpty) return;
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branch': id,
+    'branches': [id],
+    'branchAdmin': true,
+  }, SetOptions(merge: true));
+}
+
+/// Creates a NEW login for the administrator of a school and assigns it to
+/// that school at once. The signed-in administrator stays signed in (the
+/// account is made through a second Firebase app). null = worked.
+Future<String?> createBranchAdmin({
+  required String branchId,
+  required String name,
+  required String email,
+  required String password,
+}) async {
+  if (!isSystemAdmin) return 'Only the administrator can add a branch admin.';
+  if (!knownBranches.value.any((b) => b.id == branchId)) {
+    return 'Choose the school.';
+  }
+  final nm = name.trim();
+  final em = email.trim().toLowerCase();
+  if (nm.isEmpty) return 'Enter the name.';
+  if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(em)) {
+    return 'Enter a valid e-mail.';
+  }
+  if (password.length < 6) return 'The password needs at least 6 characters.';
+  FirebaseApp app;
+  try {
+    app = Firebase.app('branchAdminCreator');
+  } catch (_) {
+    app = await Firebase.initializeApp(
+        name: 'branchAdminCreator', options: DefaultFirebaseOptions.currentPlatform);
+  }
+  final auth = FirebaseAuth.instanceFor(app: app);
+  UserCredential cred;
+  try {
+    cred = await auth.createUserWithEmailAndPassword(
+        email: em, password: password);
+  } on FirebaseAuthException catch (e) {
+    if (e.code == 'email-already-in-use') {
+      return 'This e-mail already has an account. Find the person in the '
+          'list and tick "Branch admin" instead.';
+    }
+    return e.message ?? e.code;
+  }
+  try {
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(cred.user!.uid)
+        .set({
+      'role': 'teacher',
+      'name': nm,
+      'email': em,
+      'branch': branchId,
+      'branches': [branchId],
+      'branchAdmin': true,
+      'approved': true,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  } catch (e) {
+    try {
+      await cred.user!.delete(); // no login without a profile
+    } catch (_) {}
+    try {
+      await auth.signOut();
+    } catch (_) {}
+    return 'Could not save the account: $e';
+  }
+  try {
+    await auth.signOut();
+  } catch (_) {}
+  return null;
+}
+
+/// Edit one school: its name and its administrator(s). The name is returned
+/// when Save is tapped; adding / removing an administrator is saved at once.
+class _EditBranchDialog extends StatefulWidget {
+  final SchoolBranch branch;
+  const _EditBranchDialog(this.branch);
+  @override
+  State<_EditBranchDialog> createState() => _EditBranchDialogState();
+}
+
+class _EditBranchDialogState extends State<_EditBranchDialog> {
+  late final TextEditingController _name =
+  TextEditingController(text: widget.branch.name);
+  String? _nameErr, _msg;
+  bool _msgOk = false;
+  String? _pick; // person chosen in the drop-down
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() f, {String? ok}) async {
+    setState(() {
+      _busy = true;
+      _msg = null;
+    });
+    try {
+      await f();
+      if (mounted) {
+        _msg = ok;
+        _msgOk = true;
+      }
+    } catch (e) {
+      if (mounted) {
+        _msg = 'Could not save: $e';
+        _msgOk = false;
+      }
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  Future<void> _newAdmin() async {
+    final done = await showDialog<bool>(
+        context: context,
+        builder: (_) => _AddBranchAdminDialog(initialBranch: widget.branch.id));
+    if (done == true && mounted) {
+      setState(() {
+        _msg = 'Branch admin added.';
+        _msgOk = true;
+      });
+    }
+  }
+
+  String _label(Map<String, dynamic> m) {
+    final n = '${m['name'] ?? ''}'.trim();
+    final e = '${m['email'] ?? ''}'.trim();
+    if (n.isEmpty) return e;
+    return e.isEmpty ? n : '$n · $e';
+  }
+
+  Widget _admins(ColorScheme cs) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance.collection('users').snapshots(),
+      builder: (ctx, snap) {
+        if (snap.hasError) {
+          return Text('The people could not be loaded.\n${snap.error}');
+        }
+        if (!snap.hasData) {
+          return const Padding(
+              padding: EdgeInsets.all(12),
+              child: Center(child: CircularProgressIndicator()));
+        }
+        final id = widget.branch.id;
+        final admins = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+        final others = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+        for (final d in snap.data!.docs) {
+          final m = d.data();
+          if (m['rejected'] == true) continue;
+          final role = '${m['role'] ?? 'teacher'}';
+          if (role == 'admin' || role == 'student') continue;
+          if ('${m['branch'] ?? ''}'.trim() == id && m['branchAdmin'] == true) {
+            admins.add(d);
+          } else {
+            others.add(d);
+          }
+        }
+        int byName(QueryDocumentSnapshot<Map<String, dynamic>> a,
+            QueryDocumentSnapshot<Map<String, dynamic>> b) =>
+            _label(a.data()).toLowerCase().compareTo(_label(b.data()).toLowerCase());
+        admins.sort(byName);
+        others.sort(byName);
+        final pick = others.any((d) => d.id == _pick) ? _pick : null;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (admins.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 6),
+                child: Text('No administrator yet.',
+                    style: TextStyle(fontSize: 13, color: Colors.black54)),
+              )
+            else
+              for (final d in admins)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.admin_panel_settings_outlined,
+                      color: cs.primary),
+                  title: Text(_label(d.data()), overflow: TextOverflow.ellipsis),
+                  trailing: IconButton(
+                    tooltip: 'Remove as administrator',
+                    icon: Icon(Icons.person_remove_outlined,
+                        size: 20, color: cs.error),
+                    onPressed: _busy
+                        ? null
+                        : () => _run(() => setUserBranchAdmin(d.id, false),
+                        ok: 'Administrator removed.'),
+                  ),
+                ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              value: pick,
+              isExpanded: true,
+              hint: const Text('Choose an existing person'),
+              decoration: const InputDecoration(
+                  labelText: 'Add an existing person as administrator',
+                  isDense: true,
+                  border: OutlineInputBorder()),
+              items: [
+                for (final d in others)
+                  DropdownMenuItem(
+                      value: d.id,
+                      child: Text(_label(d.data()),
+                          overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged: (v) => setState(() => _pick = v),
+            ),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              FilledButton.tonal(
+                onPressed: (pick == null || _busy)
+                    ? null
+                    : () {
+                  final uid = pick;
+                  setState(() => _pick = null);
+                  _run(() => assignBranchAdmin(uid, id),
+                      ok: 'Administrator added.');
+                },
+                child: const Text('Make administrator'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _newAdmin,
+                icon: const Icon(Icons.person_add_alt_1, size: 18),
+                label: const Text('New login'),
+              ),
+            ]),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isMain = widget.branch.id.isEmpty;
+    return AlertDialog(
+      title: const Text('Edit school'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: _name,
+                autofocus: true,
+                decoration: InputDecoration(
+                    labelText: 'School name',
+                    errorText: _nameErr,
+                    isDense: true,
+                    border: const OutlineInputBorder()),
+              ),
+              const SizedBox(height: 18),
+              const Text('School administrator',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 2),
+              if (isMain)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text(
+                      'The main school is run by the system administrator.',
+                      style: TextStyle(fontSize: 13, color: Colors.black54)),
+                )
+              else ...[
+                const Text(
+                    'A school administrator has full control of this school '
+                        'only (pages, settings, exams, school year, users).',
+                    style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+                const SizedBox(height: 6),
+                _admins(cs),
+              ],
+              if (_msg != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_msg!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: _msgOk ? Colors.green.shade700 : cs.error)),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+        FilledButton(
+          onPressed: () {
+            final t = _name.text.trim();
+            if (t.isEmpty) {
+              setState(() => _nameErr = 'Enter a name.');
+              return;
+            }
+            Navigator.pop(context, t);
+          },
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+/// The school an account belongs to ('' = the main school).
+String _schoolOfUser(Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final b = '${m['branch'] ?? ''}'.trim();
+  return branches.any((x) => x.id == b) ? b : '';
+}
+
+/// EVERY school an account belongs to ('' = the main school). Accounts that
+/// were only given one school (the `branch` field) belong to just that one.
+List<String> _userBranches(
+    Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final out = <String>[];
+  final raw = m['branches'];
+  if (raw is List) {
+    for (final e in raw) {
+      var id = '$e'.trim();
+      if (id == _mainKey) id = '';
+      if (id.isNotEmpty && !branches.any((x) => x.id == id)) continue;
+      if (!out.contains(id)) out.add(id);
+    }
+  }
+  if (out.isEmpty) out.add(_schoolOfUser(m, branches));
+  return out;
+}
+
+/// Choose the schools of one person (tick as many as needed). null = cancelled.
+Future<List<String>?> _pickSchools(
+    BuildContext context, List<String> current, String who) {
+  return showDialog<List<String>>(
+    context: context,
+    builder: (ctx) {
+      final sel = {...current};
+      return StatefulBuilder(
+        builder: (ctx, setD) {
+          final items = [
+            SchoolBranch('', mainSchoolName.value),
+            ...knownBranches.value
+          ];
+          return AlertDialog(
+            title: Text('Schools of $who'),
+            content: SizedBox(
+              width: 360,
+              child: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: 6),
+                      child: Text(
+                          'Tick every school this person works in. The first '
+                              'one ticked in the list is the school opened at '
+                              'sign-in; the person can switch between them.',
+                          style:
+                          TextStyle(fontSize: 12.5, color: Colors.black54)),
+                    ),
+                  ),
+                  for (final b in items)
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: sel.contains(b.id),
+                      title: Text(b.name),
+                      onChanged: (v) => setD(() {
+                        if (v == true) {
+                          sel.add(b.id);
+                        } else {
+                          sel.remove(b.id);
+                        }
+                      }),
+                    ),
+                ]),
+              ),
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel')),
+              FilledButton(
+                onPressed: sel.isEmpty
+                    ? null
+                    : () => Navigator.pop(ctx, [
+                  // keep the order of the school list
+                  for (final b in items)
+                    if (sel.contains(b.id)) b.id
+                ]),
+                child: const Text('Save'),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+}
+
+/// Button that shows the schools of a person and opens the picker.
+Widget _userSchoolsButton(BuildContext context, String uid,
+    Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final ids = _userBranches(m, branches);
+  String nameOf(String id) => id.isEmpty
+      ? mainSchoolName.value
+      : branches.firstWhere((b) => b.id == id).name;
+  final who = '${m['name'] ?? ''}'.trim().isNotEmpty
+      ? '${m['name']}'.trim()
+      : '${m['email'] ?? ''}'.trim();
+  return OutlinedButton.icon(
+    style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8)),
+    icon: const Icon(Icons.apartment_rounded, size: 16),
+    label: Text(
+        ids.length == 1 ? nameOf(ids.first) : ids.map(nameOf).join(', '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis),
+    onPressed: () async {
+      final r = await _pickSchools(context, ids, who);
+      if (r == null) return;
+      try {
+        await setUserBranches(uid, r);
+      } catch (e) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+      }
+    },
+  );
+}
+
+/// A person with several schools: choose the one to work in now.
+Future<void> showMyBranchPicker(BuildContext context) async {
+  final ids = [
+    for (final id in myBranches.value)
+      if (id.isEmpty || knownBranches.value.any((b) => b.id == id)) id
+  ];
+  final picked = await showDialog<String>(
+    context: context,
+    builder: (ctx) => SimpleDialog(
+      title: const Text('Switch school'),
+      children: [
+        for (final id in ids)
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, id),
+            child: Row(children: [
+              Icon(
+                  id == activeBranch.value
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 18),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(id.isEmpty
+                    ? mainSchoolName.value
+                    : knownBranches.value.firstWhere((b) => b.id == id).name),
+              ),
+            ]),
+          ),
+      ],
+    ),
+  );
+  if (picked != null) await switchMyBranch(picked);
+}
+
+/// Number of accounts in every school (for the Schools dialog). System
+/// administrators work in all schools, so they are counted in the total only.
+
+// ===================== SCHOOLS DASHBOARD (all schools) =====================
+
+/// The figures of ONE school for the year on screen.
+class _SchoolFigures {
+  final String id, name;
+  _SchoolFigures(this.id, this.name);
+  int stuM = 0, stuF = 0, stuO = 0; // students
+  int teaM = 0, teaF = 0, teaO = 0; // teachers
+  int staM = 0, staF = 0, staO = 0; // other staff
+  double collected = 0, spent = 0;
+  final List<String> failed = [];
+  int get students => stuM + stuF + stuO;
+  int get teachers => teaM + teaF + teaO;
+  int get staff => staM + staF + staO;
+}
+
+String _genderKey(Object? g) {
+  final t = '${g ?? ''}'.trim().toLowerCase();
+  if (t == 'male' || t == 'm') return 'M';
+  if (t == 'female' || t == 'f') return 'F';
+  return 'O';
+}
+
+/// A collection of any school (not only the open one) for the year on screen.
+CollectionReference<Map<String, dynamic>> _colOfSchool(
+    String branch, String name) {
+  final db = FirebaseFirestore.instance;
+  final y = activeYear.value;
+  if (branch.isNotEmpty) {
+    final yy = y.isNotEmpty
+        ? y
+        : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+    return db
+        .collection('branches')
+        .doc(branch)
+        .collection('years')
+        .doc(yy)
+        .collection(name);
+  }
+  if (y.isEmpty || y == baseYear.value) return db.collection(name);
+  return db.collection('years').doc(y).collection(name);
+}
+
+Future<_SchoolFigures> _figuresOf(SchoolBranch b) async {
+  final f = _SchoolFigures(b.id, b.name);
+  final db = FirebaseFirestore.instance;
+  Future<QuerySnapshot<Map<String, dynamic>>?> read(
+      String what, Query<Map<String, dynamic>> q) async {
+    try {
+      return await q.get();
+    } catch (_) {
+      f.failed.add(what);
+      return null;
+    }
+  }
+
+  final r = await Future.wait([
+    read('students', _colOfSchool(b.id, 'students')),
+    read(
+        'teachers',
+        b.id.isEmpty
+            ? db.collection('teachers')
+            : db.collection('branches').doc(b.id).collection('teachers')),
+    read('payments', _colOfSchool(b.id, 'payments')),
+    read('expenses', _colOfSchool(b.id, 'expenses')),
+  ]);
+  for (final d in r[0]?.docs ?? const []) {
+    switch (_genderKey(d.data()['gender'])) {
+      case 'M':
+        f.stuM++;
+        break;
+      case 'F':
+        f.stuF++;
+        break;
+      default:
+        f.stuO++;
+    }
+  }
+  for (final d in r[1]?.docs ?? const []) {
+    final m = d.data();
+    final staff = '${m['role'] ?? ''}' == 'Staff';
+    switch (_genderKey(m['gender'])) {
+      case 'M':
+        staff ? f.staM++ : f.teaM++;
+        break;
+      case 'F':
+        staff ? f.staF++ : f.teaF++;
+        break;
+      default:
+        staff ? f.staO++ : f.teaO++;
+    }
+  }
+  double sum(QuerySnapshot<Map<String, dynamic>>? q) =>
+      (q?.docs ?? const []).fold<double>(0, (t, d) {
+        final a = d.data()['amount'];
+        return t + (a is num ? a.toDouble() : 0.0);
+      });
+  f.collected = sum(r[2]);
+  f.spent = sum(r[3]);
+  return f;
+}
+
+/// Totals across every school and the same figures for each school:
+/// students, teachers, other staff (male / female), money collected, expenses.
+class _SchoolsDashboard extends StatefulWidget {
+  final List<SchoolBranch> items;
+  const _SchoolsDashboard(this.items, {super.key});
+
+  @override
+  State<_SchoolsDashboard> createState() => _SchoolsDashboardState();
+}
+
+class _SchoolsDashboardState extends State<_SchoolsDashboard> {
+  late Future<List<_SchoolFigures>> _future = _load();
+
+  Future<List<_SchoolFigures>> _load() =>
+      Future.wait([for (final b in widget.items) _figuresOf(b)]);
+
+  Widget _num(String t, {bool bold = false, Color? color, double w = 46}) =>
+      SizedBox(
+        width: w,
+        child: Text(t,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
+                color: color)),
+      );
+
+  Widget _label(String t, {bool bold = false}) => Expanded(
+    child: Text(t,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
+  );
+
+  Widget _section(String title, IconData icon, Color color, List<Widget> rows) =>
+      Card(
+        margin: EdgeInsets.zero,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 8),
+              Text(title,
+                  style: TextStyle(
+                      fontSize: 14, fontWeight: FontWeight.w800, color: color)),
+            ]),
+            const Divider(height: 14),
+            ...rows,
+          ]),
+        ),
+      );
+
+  Widget _people(String title, IconData icon, Color color,
+      List<_SchoolFigures> l, int Function(_SchoolFigures) m,
+      int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
+    int sum(int Function(_SchoolFigures) g) =>
+        l.fold<int>(0, (t, x) => t + g(x));
+    final tm = sum(m), tf = sum(f), to = sum(o);
+    return _section(title, icon, color, [
+      Row(children: [
+        _label(''),
+        _num('Male', color: Colors.black54),
+        _num('Female', color: Colors.black54),
+        _num('Total', color: Colors.black54),
+      ]),
+      const SizedBox(height: 2),
+      Row(children: [
+        _label('All schools', bold: true),
+        _num('$tm', bold: true),
+        _num('$tf', bold: true),
+        _num('${tm + tf + to}', bold: true, color: color),
+      ]),
+      const Divider(height: 10),
+      for (final x in l)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(children: [
+            _label(x.name),
+            _num('${m(x)}'),
+            _num('${f(x)}'),
+            _num('${m(x) + f(x) + o(x)}'),
+          ]),
+        ),
+    ]);
+  }
+
+  Widget _moneySection(String title, IconData icon, Color color,
+      List<_SchoolFigures> l, double Function(_SchoolFigures) g) {
+    final total = l.fold<double>(0, (t, x) => t + g(x));
+    return _section(title, icon, color, [
+      Row(children: [
+        _label('All schools', bold: true),
+        _num(_money(total), bold: true, color: color, w: 120),
+      ]),
+      const Divider(height: 10),
+      for (final x in l)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(children: [
+            _label(x.name),
+            _num(_money(g(x)), w: 120),
+          ]),
+        ),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<_SchoolFigures>>(
+    future: _future,
+    builder: (context, snap) {
+      final header = Row(children: [
+        Expanded(
+          child: Text(
+              shownYear.isEmpty ? 'All schools' : 'Academic year $shownYear',
+              style:
+              const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        ),
+        IconButton(
+          tooltip: 'Refresh',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.refresh, size: 20),
+          onPressed: () => setState(() => _future = _load()),
+        ),
+      ]);
+      if (snap.hasError) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          Text('Could not load the statistics: ${snap.error}',
+              style: const TextStyle(color: kRed)),
+          const SizedBox(height: 8),
+        ]);
+      }
+      if (!snap.hasData) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          const LinearProgressIndicator(),
+          const SizedBox(height: 12),
+        ]);
+      }
+      final l = snap.data!;
+      final failed = [
+        for (final x in l)
+          if (x.failed.isNotEmpty) '${x.name} (${x.failed.join(', ')})'
+      ];
+      double sumD(double Function(_SchoolFigures) g) =>
+          l.fold<double>(0, (t, x) => t + g(x));
+      int sumI(int Function(_SchoolFigures) g) =>
+          l.fold<int>(0, (t, x) => t + g(x));
+      Widget kpi(String label, String value, Color color, IconData icon) =>
+          Card(
+            margin: EdgeInsets.zero,
+            child: SizedBox(
+              width: 170,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        Icon(icon, size: 16, color: color),
+                        const SizedBox(width: 6),
+                        Text(label,
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.black54)),
+                      ]),
+                      const SizedBox(height: 4),
+                      Text(value,
+                          style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800,
+                              color: color)),
+                    ]),
+              ),
+            ),
+          );
+      final cards = <Widget>[
+        _people('Students', Icons.school_outlined, kBlue, l, (x) => x.stuM,
+                (x) => x.stuF, (x) => x.stuO),
+        _people('Teachers', Icons.person_outline, const Color(0xFF16A085), l,
+                (x) => x.teaM, (x) => x.teaF, (x) => x.teaO),
+        _people('Other staff', Icons.badge_outlined, const Color(0xFF8E44AD), l,
+                (x) => x.staM, (x) => x.staF, (x) => x.staO),
+        _moneySection('Money collected', Icons.trending_up, kGreen, l,
+                (x) => x.collected),
+        _moneySection(
+            'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
+      ];
+      return LayoutBuilder(builder: (context, c) {
+        final w = c.maxWidth;
+        final cols = w >= 1100 ? 3 : (w >= 700 ? 2 : 1);
+        const gap = 12.0;
+        final cw = (w - gap * (cols - 1)) / cols;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          Wrap(spacing: gap, runSpacing: gap, children: [
+            kpi('Students', '${sumI((x) => x.students)}', kBlue,
+                Icons.school_outlined),
+            kpi('Teachers', '${sumI((x) => x.teachers)}',
+                const Color(0xFF16A085), Icons.person_outline),
+            kpi('Other staff', '${sumI((x) => x.staff)}',
+                const Color(0xFF8E44AD), Icons.badge_outlined),
+            kpi('Money collected', _money(sumD((x) => x.collected)), kGreen,
+                Icons.trending_up),
+            kpi('Expenses', _money(sumD((x) => x.spent)), kRed,
+                Icons.trending_down),
+          ]),
+          const SizedBox(height: gap),
+          Wrap(spacing: gap, runSpacing: gap, children: [
+            for (final cd in cards) SizedBox(width: cw, child: cd),
+          ]),
+          if (failed.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text('Could not read: ${failed.join('; ')}',
+                  style: const TextStyle(fontSize: 12, color: kRed)),
+            ),
+          const SizedBox(height: 16),
+        ]);
+      });
+    },
+  );
+}
+
+
+/// The statistics of every school on a wide, full screen page.
+class _SchoolsStatsPage extends StatelessWidget {
+  final List<SchoolBranch> items;
+  const _SchoolsStatsPage({required this.items});
+
+  @override
+  Widget build(BuildContext context) => Dialog.fullscreen(
+    child: Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          tooltip: 'Close',
+          icon: const Icon(Icons.close),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: const Text('Statistics of all schools'),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1400),
+            child: _SchoolsDashboard(items,
+                key: ValueKey(items.map((b) => b.id).join(','))),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _SchoolUserStats {
+  final int total, admins;
+  final Map<String, int> perSchool;
+  const _SchoolUserStats(this.total, this.admins, this.perSchool);
+
+  factory _SchoolUserStats.from(
+      QuerySnapshot<Map<String, dynamic>>? snap, List<SchoolBranch> branches) {
+    var total = 0, admins = 0;
+    final per = <String, int>{};
+    for (final d in snap?.docs ??
+        const <QueryDocumentSnapshot<Map<String, dynamic>>>[]) {
+      final m = d.data();
+      if (m['rejected'] == true) continue;
+      total++;
+      if ('${m['role'] ?? 'teacher'}' == 'admin') {
+        admins++;
+        continue;
+      }
+      for (final id in _userBranches(m, branches)) {
+        per[id] = (per[id] ?? 0) + 1;
+      }
+    }
+    return _SchoolUserStats(total, admins, per);
+  }
+
+  int of(String id) => perSchool[id] ?? 0;
+}
+
+/// The people of one school (or of every school when [branchId] is null).
+class _SchoolUsersDialog extends StatefulWidget {
+  final String? branchId;
+  final String title;
+  const _SchoolUsersDialog({required this.branchId, required this.title});
+  @override
+  State<_SchoolUsersDialog> createState() => _SchoolUsersDialogState();
+}
+
+class _SchoolUsersDialogState extends State<_SchoolUsersDialog> {
+  String _q = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final branches = knownBranches.value;
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 520,
+        height: 480,
+        child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: FirebaseFirestore.instance.collection('users').snapshots(),
+          builder: (ctx, snap) {
+            if (snap.hasError) {
+              return Center(
+                  child: Text('The people could not be loaded.\n${snap.error}',
+                      textAlign: TextAlign.center));
+            }
+            if (!snap.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final all = <Map<String, dynamic>>[];
+            for (final d in snap.data!.docs) {
+              final m = d.data();
+              if (m['rejected'] == true) continue;
+              final role = '${m['role'] ?? 'teacher'}';
+              if (widget.branchId != null) {
+                // administrators work in every school: not listed per school
+                if (role == 'admin') continue;
+                if (!_userBranches(m, branches).contains(widget.branchId)) {
+                  continue;
+                }
+              }
+              all.add({...m, '_uid': d.id});
+            }
+            String nameOf(Map<String, dynamic> m) =>
+                '${m['name'] ?? ''}'.trim().isNotEmpty
+                    ? '${m['name']}'.trim()
+                    : '${m['email'] ?? ''}'.trim();
+            all.sort((a, b) =>
+                nameOf(a).toLowerCase().compareTo(nameOf(b).toLowerCase()));
+            // how many of each account type
+            final byRole = <String, int>{};
+            for (final m in all) {
+              final r = '${m['role'] ?? 'teacher'}';
+              byRole[r] = (byRole[r] ?? 0) + 1;
+            }
+            final shown = all.where((m) {
+              final t = '${m['name'] ?? ''} ${m['email'] ?? ''}'.toLowerCase();
+              return _q.isEmpty || t.contains(_q);
+            }).toList();
+            return Column(children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                    [
+                      '${all.length} ${all.length == 1 ? 'user' : 'users'}',
+                      for (final e in byRole.entries)
+                        '${UserProfile.roleLabel(e.key)} ${e.value}',
+                    ].join(' · '),
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: cs.primary)),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                decoration: const InputDecoration(
+                    hintText: 'Search name or email',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: shown.isEmpty
+                    ? const Center(child: Text('Nobody found.'))
+                    : ListView.separated(
+                  itemCount: shown.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (ctx, i) {
+                    final m = shown[i];
+                    final role = '${m['role'] ?? 'teacher'}';
+                    final email = '${m['email'] ?? ''}'.trim();
+                    final isBA = m['branchAdmin'] == true &&
+                        _schoolOfUser(m, branches).isNotEmpty;
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(nameOf(m),
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                          [
+                            UserProfile.roleLabel(role),
+                            if (isBA) 'Branch admin',
+                            if ('${m['name'] ?? ''}'.trim().isNotEmpty &&
+                                email.isNotEmpty)
+                              email,
+                          ].join(' · '),
+                          overflow: TextOverflow.ellipsis),
+                      // change the school of this person (administrators
+                      // work in every school)
+                      trailing: role == 'admin'
+                          ? const Text('All schools',
+                          style: TextStyle(
+                              fontSize: 12.5, color: Colors.black54))
+                          : SizedBox(
+                        width: 190,
+                        child: _userSchoolsButton(
+                            context, '${m['_uid']}', m, branches),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ]);
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+      ],
+    );
+  }
+}
+
+/// The "Schools / branches" dialog: switch school, add, rename, remove and
+/// give people to a school. Administrator only.
+Future<void> showBranchDialog(BuildContext context) async {
+  if (!isSystemAdmin) return;
+  await loadBranches();
+  if (!context.mounted) return;
+  final ctl = TextEditingController();
+  String? err;
+  var copy = true;
+  var busy = false;
+  void toast(BuildContext c, String t) =>
+      ScaffoldMessenger.maybeOf(c)?.showSnackBar(SnackBar(content: Text(t)));
+  final picked = await showDialog<SchoolBranch>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AnimatedBuilder(
+        animation:
+        Listenable.merge([knownBranches, activeBranch, mainSchoolName]),
+        builder: (ctx, _) {
+          final cs = Theme.of(ctx).colorScheme;
+          final items = [
+            SchoolBranch('', mainSchoolName.value),
+            ...knownBranches.value,
+          ];
+          return AlertDialog(
+            title: const Text('Schools / branches'),
+            content: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: FirebaseFirestore.instance.collection('users').snapshots(),
+              builder: (sctx, usnap) {
+                final stats =
+                _SchoolUserStats.from(usnap.data, knownBranches.value);
+                return SizedBox(
+                  width: 420,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                            'Each school has its own students, classes, exams, '
+                                'results, attendance, finance, letterhead and '
+                                'settings. Tap a school to open it. Teachers and '
+                                'accounts are shared; give each person to a school '
+                                'with "Assign people".',
+                            style: TextStyle(fontSize: 13, color: Colors.black54)),
+                        const SizedBox(height: 10),
+                        // users across every school (tap to see the list)
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: cs.primaryContainer.withValues(alpha: 0.45),
+                          child: ListTile(
+                            dense: true,
+                            leading: Icon(Icons.groups_2_outlined, color: cs.primary),
+                            title: Text(
+                                usnap.hasError
+                                    ? 'Users could not be counted'
+                                    : '${stats.total} users in total',
+                                style: const TextStyle(fontWeight: FontWeight.w800)),
+                            subtitle: Text(
+                                'Across ${items.length} '
+                                    '${items.length == 1 ? 'school' : 'schools'}'
+                                    '${stats.admins > 0 ? ' · ${stats.admins} admin${stats.admins == 1 ? '' : 's'} (all schools)' : ''}'
+                                    ' · tap to see everyone'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => showDialog<void>(
+                                context: ctx,
+                                builder: (_) => const _SchoolUsersDialog(
+                                    branchId: null, title: 'All users')),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: cs.secondaryContainer.withValues(alpha: 0.45),
+                          child: ListTile(
+                            dense: true,
+                            leading:
+                            Icon(Icons.insights_outlined, color: cs.primary),
+                            title: const Text('Statistics of all schools',
+                                style: TextStyle(fontWeight: FontWeight.w800)),
+                            subtitle: const Text(
+                                'Students, teachers, staff, money collected '
+                                    'and expenses · tap to open'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => showDialog<void>(
+                              context: ctx,
+                              useSafeArea: false,
+                              builder: (_) => _SchoolsStatsPage(items: items),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        for (final b in items)
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                                b.id == activeBranch.value
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_unchecked,
+                                color: cs.primary),
+                            title: Text(b.name,
+                                style: TextStyle(
+                                    fontWeight: b.id == activeBranch.value
+                                        ? FontWeight.w800
+                                        : FontWeight.w500)),
+                            subtitle: b.id.isEmpty
+                                ? const Text('Original school')
+                                : null,
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding:
+                                    const EdgeInsets.symmetric(horizontal: 6)),
+                                icon: const Icon(Icons.people_outline, size: 18),
+                                label: Text('${stats.of(b.id)}'),
+                                onPressed: () => showDialog<void>(
+                                    context: ctx,
+                                    builder: (_) => _SchoolUsersDialog(
+                                        branchId: b.id,
+                                        title: 'Users of ${b.name}')),
+                              ),
+                              IconButton(
+                                tooltip: 'Edit name and administrator',
+                                icon: const Icon(Icons.edit_outlined, size: 20),
+                                onPressed: () async {
+                                  final n = await showDialog<String>(
+                                      context: ctx,
+                                      builder: (_) => _EditBranchDialog(b));
+                                  if (n == null || n == b.name) return;
+                                  final e = await renameBranch(b.id, n);
+                                  if (e != null && ctx.mounted) toast(ctx, e);
+                                },
+                              ),
+                              if (b.id.isNotEmpty)
+                                IconButton(
+                                  tooltip: 'Remove from the list',
+                                  icon: Icon(Icons.delete_outline,
+                                      size: 20, color: cs.error),
+                                  onPressed: () async {
+                                    final ok = await showDialog<bool>(
+                                      context: ctx,
+                                      builder: (c2) => AlertDialog(
+                                        title: Text('Remove ${b.name}?'),
+                                        content: const Text(
+                                            'The school disappears from the app and '
+                                                'people assigned to it go back to the '
+                                                'main school. Its records are NOT '
+                                                'deleted from the database, but they '
+                                                'can no longer be opened from the app.'),
+                                        actions: [
+                                          TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(c2, false),
+                                              child: const Text('Cancel')),
+                                          FilledButton(
+                                              style: FilledButton.styleFrom(
+                                                  backgroundColor: cs.error),
+                                              onPressed: () =>
+                                                  Navigator.pop(c2, true),
+                                              child: const Text('Remove')),
+                                        ],
+                                      ),
+                                    );
+                                    if (ok != true) return;
+                                    final e = await removeBranch(b.id);
+                                    if (e != null && ctx.mounted) toast(ctx, e);
+                                  },
+                                ),
+                            ]),
+                            onTap: () => Navigator.pop(ctx, b),
+                          ),
+                        const Divider(height: 24),
+                        TextField(
+                          controller: ctl,
+                          decoration: InputDecoration(
+                            labelText: 'Add a school / branch',
+                            hintText: 'e.g. Hargeisa Branch',
+                            errorText: err,
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                        CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: copy,
+                          onChanged: (v) => setD(() => copy = v ?? true),
+                          title: const Text(
+                              'Start with the main school\'s subjects, classes, '
+                                  'grades and access',
+                              style: TextStyle(fontSize: 13)),
+                        ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: FilledButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () async {
+                              setD(() {
+                                busy = true;
+                                err = null;
+                              });
+                              final e =
+                              await addBranch(ctl.text, copySettings: copy);
+                              if (!ctx.mounted) return;
+                              setD(() {
+                                busy = false;
+                                err = e;
+                              });
+                              if (e == null) {
+                                ctl.clear();
+                                toast(ctx,
+                                    'School added. Tap it to open it and set it up.');
+                              }
+                            },
+                            icon: const Icon(Icons.add_business, size: 18),
+                            label: const Text('Add school'),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        OutlinedButton.icon(
+                          onPressed: () => showDialog<void>(
+                              context: ctx,
+                              builder: (_) => const _BranchPeopleDialog()),
+                          icon: const Icon(Icons.groups_2_outlined, size: 18),
+                          label: const Text('Assign people to schools'),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close')),
+            ],
+          );
+        },
+      ),
+    ),
+  );
+  // Let the dialog finish closing before anything is disposed or the school
+  // changes, otherwise widgets that are still animating out get rebuilt.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  ctl.dispose();
+  if (picked != null && picked.id != activeBranch.value) {
+    await switchMyBranch(picked.id);
+  }
+}
+
+/// Lists every account with a drop-down to choose its school and a tick to
+/// make the person the administrator of that school (branch admin). "New
+/// branch admin" creates a new login that is assigned at once.
+class _BranchPeopleDialog extends StatefulWidget {
+  const _BranchPeopleDialog();
+  @override
+  State<_BranchPeopleDialog> createState() => _BranchPeopleDialogState();
+}
+
+class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
+  String _q = '';
+  String? _msg;
+  bool _msgOk = false;
+
+  Future<void> _run(Future<void> Function() f) async {
+    try {
+      await f();
+      if (mounted) setState(() => _msg = null);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _msg = 'Could not save: $e';
+          _msgOk = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _newAdmin() async {
+    final ok = await showDialog<bool>(
+        context: context, builder: (_) => const _AddBranchAdminDialog());
+    if (ok == true && mounted) {
+      setState(() {
+        _msg = 'Branch admin added and assigned to the school.';
+        _msgOk = true;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('People and their school'),
+      content: SizedBox(
+        width: 520,
+        height: 480,
+        child: Column(children: [
+          Row(children: [
+            Expanded(
+              child: TextField(
+                decoration: const InputDecoration(
+                    hintText: 'Search name or email',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              onPressed: _newAdmin,
+              icon: const Icon(Icons.person_add_alt_1, size: 18),
+              label: const Text('New branch admin'),
+            ),
+          ]),
+          if (_msg != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(_msg!,
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        color: _msgOk ? Colors.green.shade700 : cs.error)),
+              ),
+            ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: FirebaseFirestore.instance.collection('users').snapshots(),
+              builder: (ctx, snap) {
+                if (snap.hasError) {
+                  return Center(
+                      child: Text('The people could not be loaded.\n${snap.error}',
+                          textAlign: TextAlign.center));
+                }
+                if (!snap.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                final docs = snap.data!.docs.where((d) {
+                  final m = d.data();
+                  if (m['rejected'] == true) return false;
+                  final t = '${m['name'] ?? ''} ${m['email'] ?? ''}'.toLowerCase();
+                  return _q.isEmpty || t.contains(_q);
+                }).toList()
+                  ..sort((a, b) =>
+                      '${a.data()['name'] ?? a.data()['email'] ?? ''}'
+                          .toLowerCase()
+                          .compareTo(
+                          '${b.data()['name'] ?? b.data()['email'] ?? ''}'
+                              .toLowerCase()));
+                if (docs.isEmpty) return const Center(child: Text('Nobody found.'));
+                return ValueListenableBuilder<List<SchoolBranch>>(
+                  valueListenable: knownBranches,
+                  builder: (ctx, branches, _) => ListView.separated(
+                    itemCount: docs.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (ctx, i) {
+                      final uid = docs[i].id;
+                      final m = docs[i].data();
+                      final role = '${m['role'] ?? 'teacher'}';
+                      final name = '${m['name'] ?? ''}'.trim();
+                      final email = '${m['email'] ?? ''}'.trim();
+                      final cur = '${m['branch'] ?? ''}'.trim();
+                      final value = branches.any((b) => b.id == cur) ? cur : '';
+                      final isBA = m['branchAdmin'] == true && value.isNotEmpty;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(name.isEmpty ? email : name,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600)),
+                                Text(
+                                    [
+                                      UserProfile.roleLabel(role),
+                                      if (name.isNotEmpty) email
+                                    ].join(' · '),
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 12, color: Colors.black54)),
+                                if (isBA)
+                                  Text('Branch admin',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: cs.primary)),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          if (role == 'admin')
+                            const Text('All schools',
+                                style: TextStyle(
+                                    fontSize: 12.5, color: Colors.black54))
+                          else
+                            SizedBox(
+                              width: 170,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _userSchoolsButton(
+                                      context, uid, m, branches),
+                                  if (role != 'student') ...[
+                                    // Tick 1: administrator of this school
+                                    Row(mainAxisSize: MainAxisSize.min, children: [
+                                      SizedBox(
+                                        width: 28,
+                                        height: 24,
+                                        child: Checkbox(
+                                          visualDensity: VisualDensity.compact,
+                                          value: isBA,
+                                          onChanged: value.isEmpty
+                                              ? null
+                                              : (v) => _run(() =>
+                                              setUserBranchAdmin(uid, v == true)),
+                                        ),
+                                      ),
+                                      Flexible(
+                                        child: Text(
+                                            value.isEmpty
+                                                ? 'Pick a school first'
+                                                : 'Branch admin',
+                                            style: const TextStyle(fontSize: 12.5)),
+                                      ),
+                                    ]),
+                                    // Tick 2: teacher / staff account type
+                                    Row(mainAxisSize: MainAxisSize.min, children: [
+                                      SizedBox(
+                                        width: 28,
+                                        height: 24,
+                                        child: Checkbox(
+                                          visualDensity: VisualDensity.compact,
+                                          value: role == 'teacher',
+                                          // Ticking makes the person a teacher /
+                                          // staff. To give another type (finance,
+                                          // student affairs...) use Settings > Users.
+                                          onChanged: role == 'teacher'
+                                              ? null
+                                              : (v) {
+                                            if (v == true) {
+                                              _run(() => setUserRole(uid, 'teacher'));
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const Flexible(
+                                        child: Text('Teacher / Staff',
+                                            style: TextStyle(fontSize: 12.5)),
+                                      ),
+                                    ]),
+                                  ],
+                                ],
+                              ),
+                            ),
+                        ]),
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
+        ]),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+      ],
+    );
+  }
+}
+
+/// Creates a new login for the administrator of one school.
+class _AddBranchAdminDialog extends StatefulWidget {
+  final String? initialBranch;
+  const _AddBranchAdminDialog({this.initialBranch});
+  @override
+  State<_AddBranchAdminDialog> createState() => _AddBranchAdminDialogState();
+}
+
+class _AddBranchAdminDialogState extends State<_AddBranchAdminDialog> {
+  final _name = TextEditingController();
+  final _email = TextEditingController();
+  final _pw = TextEditingController();
+  late String _branch = widget.initialBranch ?? activeBranch.value;
+  bool _busy = false, _show = false;
+  String? _err;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _email.dispose();
+    _pw.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _busy = true;
+      _err = null;
+    });
+    final e = await createBranchAdmin(
+        branchId: _branch,
+        name: _name.text,
+        email: _email.text,
+        password: _pw.text);
+    if (!mounted) return;
+    if (e == null) {
+      Navigator.pop(context, true);
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _err = e;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final branches = knownBranches.value;
+    final value = branches.any((b) => b.id == _branch) ? _branch : null;
+    return AlertDialog(
+      title: const Text('New branch admin'),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: branches.isEmpty
+              ? const Text('Add a school first, then add its administrator.')
+              : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                  'Creates a login for the person who runs one school. '
+                      'They are the full administrator of that school (all '
+                      'pages, settings, exams, school year and users) but '
+                      'cannot see other schools or add schools.',
+                  style: TextStyle(fontSize: 13, color: Colors.black54)),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: value,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                    labelText: 'School',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                items: [
+                  for (final b in branches)
+                    DropdownMenuItem(
+                        value: b.id,
+                        child: Text(b.name, overflow: TextOverflow.ellipsis)),
+                ],
+                onChanged: (v) => setState(() => _branch = v ?? ''),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _name,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                    labelText: 'Full name',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _email,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                    labelText: 'E-mail (the login)',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _pw,
+                obscureText: !_show,
+                decoration: InputDecoration(
+                  labelText: 'Password (at least 6 characters)',
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                        _show ? Icons.visibility_off : Icons.visibility,
+                        size: 20),
+                    onPressed: () => setState(() => _show = !_show),
+                  ),
+                ),
+              ),
+              if (_err != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_err!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: Theme.of(context).colorScheme.error)),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('Cancel')),
+        if (branches.isNotEmpty)
+          FilledButton(
+            onPressed: _busy ? null : _save,
+            child: _busy
+                ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2))
+                : const Text('Create'),
+          ),
+      ],
+    );
+  }
 }
 
 class ExamService {
@@ -774,7 +3419,7 @@ class ExamService {
 
   // ---------------- General school letterhead (one for all) ----------------
   DocumentReference<Map<String, dynamic>> get _settings =>
-      _db.collection('settings').doc('general');
+      _db.settingsDoc('general');
 
   /// Live letterhead image bytes (null = not registered yet).
   Stream<Uint8List?> watchLetterhead() => _settings.snapshots().map((d) {
@@ -6297,6 +8942,31 @@ class _UploadAllButtonState extends State<_UploadAllButton> {
 }
 
 
+/// Same person = same words, in any order, ignoring case and punctuation
+/// ("Ahmed Mohamed" = "mohamed  ahmed").
+String _personKey(String n) {
+  final w = n
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+      .split(RegExp(r'\s+'))
+      .where((x) => x.isNotEmpty)
+      .toList()
+    ..sort();
+  return w.join(' ');
+}
+
+/// Every person once: the same student saved twice in a list (for example a
+/// copy that is also kept for the whole class) is printed / exported once.
+List<String> _onePerPerson(List<String> names) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final n in names) {
+    final k = _personKey(n);
+    if (k.isEmpty || seen.add(k)) out.add(n);
+  }
+  return out;
+}
+
 /// The sections of the school are kept FOR EACH EXAM (Monthly1, Mid-term,
 /// Monthly2, Final...). The sections you see (Sections tab, attendance,
 /// results...) are the ones of the active exam. When another exam is made
@@ -6374,6 +9044,54 @@ class ExamLayoutService {
     }
   }
 
+  /// READ ONLY. The students that are in two (or more) DIFFERENT sections of
+  /// one class (1A-A and 1A-B) in the sections on screen, which are the
+  /// sections of the active exam: the section of every student is the one of
+  /// that exam (the other exams keep their own layout, saved separately).
+  /// Nothing is changed or removed.
+  static Future<List<({String cls, String name, List<String> sections})>>
+  sectionDuplicates() async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.yearCol('students').get());
+    final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
+    // class + person -> (shown name, the sections that have this person)
+    final groups = <String, ({String cls, String name, Set<String> ids})>{};
+    for (final x in stu.docs) {
+      final c = info['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || !c.isSub) continue; // only divided sections
+      final raw = '${x.data()['name'] ?? ''}'.trim();
+      final k = _personKey(raw);
+      if (k.isEmpty) continue;
+      final key = '${c.form}|${c.classKey}|$k';
+      final g = groups.putIfAbsent(
+          key,
+              () => (
+          cls: SectionInfo.code(c.form, c.classKey),
+          name: raw,
+          ids: <String>{}
+          ));
+      g.ids.add(c.id);
+    }
+    final out = <({String cls, String name, List<String> sections})>[
+      for (final g in groups.values)
+        if (g.ids.length > 1) // different sections only
+          (
+          cls: g.cls,
+          name: g.name,
+          sections: ([for (final id in g.ids) info[id]!.fullName]..sort())
+          )
+    ];
+    out.sort((a, b) {
+      final c = a.cls.compareTo(b.cls);
+      return c != 0
+          ? c
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return out;
+  }
+
   /// Finds students that sit TWICE in the same whole class (same form +
   /// class + name). Returns the records that are the extra copies (the copy
   /// with a login / a real student number is the one that is kept). With
@@ -6399,10 +9117,15 @@ class ExamLayoutService {
     final groups = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
     for (final x in stu.docs) {
       final c = info['${x.data()['sectionId'] ?? ''}'];
-      if (c == null || c.isSub) continue;
+      if (c == null) continue;
       final nm = norm('${x.data()['name'] ?? ''}');
       if (nm.isEmpty) continue;
-      groups.putIfAbsent('${c.form}|${c.classKey}|$nm', () => []).add(x);
+      // the whole class, and (separately) the divided sections of a class:
+      // a person may be in ONE section only (not 1A-A and 1A-B)
+      groups
+          .putIfAbsent('${c.isSub ? 'S' : 'W'}|${c.form}|${c.classKey}|$nm',
+              () => [])
+          .add(x);
     }
     int score(QueryDocumentSnapshot<Map<String, dynamic>> x) {
       final m = x.data();
@@ -6686,7 +9409,7 @@ class ExamLayoutService {
 /// that exam. The first time, the admin says which exam the papers saved so
 /// far belong to.
 Future<void> switchActiveExam(BuildContext context, String exam) async {
-  if (!isSystemAdmin) {
+  if (!isSchoolAdmin) {
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         content: Text('Only the administrator can switch the exam.')));
     return;
@@ -6900,7 +9623,7 @@ class _FormReleasePicker extends StatelessWidget {
 /// Lets the administrator choose which forms see [exam] (results and
 /// attendance) on their student accounts, without switching the active exam.
 Future<void> editReleasedForms(BuildContext context, String exam) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final messenger = ScaffoldMessenger.of(context);
   final closed = <String>{...appSettings.value.closedFormsOf(exam)};
   DateTime? relDate = appSettings.value.releaseDateTimeOf(exam);
@@ -7915,7 +10638,7 @@ class AssignmentService {
 
   // ---------------- Per-button details ----------------
   DocumentReference<Map<String, dynamic>> get _details =>
-      _db.collection('settings').doc('assignmentDetails');
+      _db.settingsDoc('assignmentDetails');
 
   /// Live map "subject_form" -> saved teacher / marks / time.
   Stream<Map<String, AssignmentDetails>> watchDetails() =>
@@ -9081,6 +11804,74 @@ Future<void> logStudentEvents(List<Map<String, dynamic>> events) async {
   } catch (_) {}
 }
 
+/// Puts a deleted student back from the copy kept when it was deleted. The
+/// class is created again too when it was deleted as well.
+Future<String> restoreDeletedStudent(String studentId) async {
+  final db = FirebaseFirestore.instance;
+  final ref = db.yearCol('deletedStudents').doc(studentId);
+  final d = await ref.get();
+  if (!d.exists) throw Exception('No backup of this student was saved.');
+  final m = Map<String, dynamic>.from(d.data()!);
+  for (final k in ['deletedReason', 'deletedAt', 'deletedBy']) {
+    m.remove(k);
+  }
+  final name = '${m['name'] ?? ''}';
+  final sid = '${m['sectionId'] ?? ''}';
+  final secRef = db.yearCol('sections').doc(sid);
+  var secDoc = await secRef.get();
+  if (!secDoc.exists) {
+    final bk = await db.yearCol('deletedSections').doc(sid).get();
+    if (!bk.exists) {
+      throw Exception('The class of $name was deleted and no copy of it was '
+          'kept. Create the class again in Sections, then move the student.');
+    }
+    final sm = Map<String, dynamic>.from(bk.data()!);
+    sm.remove('deletedAt');
+    sm.remove('deletedBy');
+    await secRef.set(sm);
+    secDoc = await secRef.get();
+    try {
+      await bk.reference.delete();
+    } catch (_) {}
+  }
+  // the same person must not be in the class twice
+  final key = _personKey(name);
+  final cls = SectionInfo.fromDoc(secDoc);
+  final secs = await db.yearCol('sections').get();
+  final sibs = [
+    for (final x in secs.docs)
+      if (SectionInfo.fromDoc(x).form == cls.form &&
+          SectionInfo.fromDoc(x).classKey == cls.classKey)
+        x.id
+  ];
+  for (var i = 0; i < sibs.length; i += 30) {
+    final q = await db
+        .yearCol('students')
+        .where('sectionId', whereIn: sibs.skip(i).take(30).toList())
+        .get();
+    for (final x in q.docs) {
+      if (x.id != studentId &&
+          key.isNotEmpty &&
+          _personKey('${x.data()['name'] ?? ''}') == key) {
+        throw Exception('$name is already in this class, so the deleted '
+            'copy was not restored.');
+      }
+    }
+  }
+  await db.yearCol('students').doc(studentId).set(m);
+  await ref.delete();
+  final label = (await _sectionLabels())[sid] ?? '';
+  await logStudentEvents([
+    {
+      'type': 'added',
+      'studentId': studentId,
+      'studentName': name,
+      'to': label.isEmpty ? 'Restored' : '$label (restored)',
+    }
+  ]);
+  return name;
+}
+
 /// section id -> readable class label (3C, 3C - Section B ...).
 Future<Map<String, String>> _sectionLabels() async {
   try {
@@ -9236,11 +12027,106 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
     ('added', 'New students', Icons.person_add_alt_1),
     ('moved', 'Transferred', Icons.swap_horiz),
     ('deleted', 'Deleted', Icons.person_remove_alt_1),
+    ('teachers', 'Deleted teachers', Icons.badge_outlined),
   ];
 
-  Widget _studentRow(Map<String, dynamic> m) {
+  // ids of the deleted students that have a copy (they can be restored)
+  late final Stream<Set<String>> _backupIds = FirebaseFirestore.instance
+      .yearCol('deletedStudents')
+      .snapshots()
+      .map((q) => {for (final d in q.docs) d.id})
+      .asBroadcastStream();
+  final Set<String> _restoring = {};
+
+  Future<void> _restore(String key, String what,
+      Future<String> Function() run) async {
+    if (_restoring.contains(key)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _restoring.add(key));
+    try {
+      final name = await run();
+      messenger.showSnackBar(SnackBar(content: Text('$name restored')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Could not restore $what: '
+              '${'$e'.replaceFirst('Exception: ', '')}')));
+    } finally {
+      if (mounted) setState(() => _restoring.remove(key));
+    }
+  }
+
+  Widget _restoreButton(String key, String what, Future<String> Function() run) =>
+      TextButton.icon(
+        style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 8)),
+        onPressed: _restoring.contains(key) ? null : () => _restore(key, what, run),
+        icon: _restoring.contains(key)
+            ? const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2))
+            : const Icon(Icons.restore, size: 18),
+        label: const Text('Restore'),
+      );
+
+  Widget _deletedTeachers() {
+    final tf = DateFormat('d MMM yyyy, HH:mm');
+    return StreamBuilder<List<Map<String, dynamic>>>(
+      stream: TeacherService().watchDeleted(),
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return Text('Could not load the deleted teachers.\n${snap.error}',
+              style: const TextStyle(color: Colors.red));
+        }
+        if (!snap.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        final rows = snap.data!;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const SizedBox(height: 12),
+          Text('Deleted teachers and staff (${rows.length})',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          if (rows.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text('No teacher or staff member was deleted.', style: _hint),
+            ),
+          for (final m in rows)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: CircleAvatar(
+                radius: 18,
+                backgroundColor: Colors.red.withOpacity(0.12),
+                child: Icon(Icons.badge_outlined,
+                    size: 18, color: Colors.red.shade700),
+              ),
+              title: Text('${m['name'] ?? ''}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: Text([
+                if ('${m['role'] ?? ''}'.isNotEmpty) '${m['role']}',
+                if (_time(m['deletedAt']) != null)
+                  'Deleted ${tf.format(_time(m['deletedAt'])!)}',
+              ].join(' · ')),
+              trailing: _restoreButton('t${m['id']}', 'this person', () async {
+                await TeacherService().restore('${m['id']}');
+                return '${m['name'] ?? 'Teacher'}';
+              }),
+            ),
+        ]);
+      },
+    );
+  }
+
+  Widget _studentRow(Map<String, dynamic> m, [Set<String> backups = const {}]) {
     final tf = DateFormat('d MMM yyyy, HH:mm');
     final type = '${m['type'] ?? ''}';
+    final sid = '${m['studentId'] ?? ''}';
+    final canRestore = type == 'deleted' && sid.isNotEmpty && backups.contains(sid);
     final from = '${m['from'] ?? ''}';
     final to = '${m['to'] ?? ''}';
     final by = '${m['byName'] ?? ''}';
@@ -9266,9 +12152,15 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
       title: Text('${m['studentName'] ?? ''}',
           style: const TextStyle(fontWeight: FontWeight.w600)),
       subtitle: Text('$what${by.isEmpty ? '' : ' - by $by'}'),
-      trailing: Text(
-          _time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
-          style: _hint),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        Text(_time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
+            style: _hint),
+        if (canRestore) ...[
+          const SizedBox(width: 6),
+          _restoreButton('s$sid', 'this student',
+                  () => restoreDeletedStudent(sid)),
+        ],
+      ]),
     );
   }
 
@@ -9309,27 +12201,33 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             : type == 'moved'
             ? 'No students were transferred on this date.'
             : 'No students were deleted on this date.';
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 12),
-            Text('$label (${rows.length})',
-                style:
-                const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: _pickRange,
-              icon: const Icon(Icons.calendar_today, size: 18),
-              label: Text(_rangeLabel()),
-            ),
-            if (rows.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(empty, style: _hint),
-              )
-            else
-              for (final m in rows) _studentRow(m),
-          ],
+        return StreamBuilder<Set<String>>(
+          stream: type == 'deleted' ? _backupIds : null,
+          builder: (context, bs) {
+            final backups = bs.data ?? const <String>{};
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 12),
+                Text('$label (${rows.length})',
+                    style:
+                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _pickRange,
+                  icon: const Icon(Icons.calendar_today, size: 18),
+                  label: Text(_rangeLabel()),
+                ),
+                if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(empty, style: _hint),
+                  )
+                else
+                  for (final m in rows) _studentRow(m, backups),
+              ],
+            );
+          },
         );
       },
     );
@@ -9436,7 +12334,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             const SizedBox(height: 4),
             Text(
                 widget.students
-                    ? 'New, transferred and deleted students'
+                    ? 'New, transferred and deleted students and teachers'
                     : 'Who logged in or out, and who is online',
                 style: _hint),
             const SizedBox(height: 10),
@@ -9452,6 +12350,8 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             ]),
             if (_filter == 'in' || _filter == 'out')
               _loginLog()
+            else if (_filter == 'teachers')
+              _deletedTeachers()
             else
               _studentLog(_filter),
           ],
@@ -9714,6 +12614,11 @@ class UserProfile {
   /// Class monitor: the classes (whole classes like 1A) this person takes the
   /// DAILY attendance of. Set by the administrator in Settings > Users.
   final List<String> monitorSections;
+
+  /// Administrator of ONE school (branch): sees every page of that school but
+  /// is not the system administrator (cannot switch schools or years, add
+  /// schools, or see the activity log). Set in Schools > Assign people.
+  final bool branchAdmin;
   const UserProfile({
     required this.uid,
     required this.role,
@@ -9728,6 +12633,7 @@ class UserProfile {
     this.rejected = false,
     this.financeSections = const [],
     this.monitorSections = const [],
+    this.branchAdmin = false,
   });
 
   static const roles = ['admin', 'teacher', 'affairs', 'finance', 'student'];
@@ -9737,9 +12643,10 @@ class UserProfile {
 
   bool get isAdmin => role == 'admin';
 
-  /// Only administrators can open everything. Full access can only be
-  /// given by assigning the Admin account type.
-  bool get fullAccess => role == 'admin';
+  /// Only administrators (and the administrator of a school, inside that
+  /// school) can open everything. Full access can only be given by assigning
+  /// the Admin account type or the Branch admin tick.
+  bool get fullAccess => role == 'admin' || branchAdmin;
 
   List<String> effectiveAccess(AppSettings st) {
     if (fullAccess) return AppPages.all;
@@ -9775,6 +12682,9 @@ class UserProfile {
       pending: m['pendingLogin'] == true,
       approved: m['approved'] != false,
       rejected: m['rejected'] == true,
+      branchAdmin: r != 'student' &&
+          m['branchAdmin'] == true &&
+          '${m['branch'] ?? ''}'.trim().isNotEmpty,
       financeSections: m['financeSections'] is List
           ? [
         for (final e in (m['financeSections'] as List))
@@ -9939,8 +12849,13 @@ class TeacherScope {
   /// system (school year, active exam, released forms). Everybody else can
   /// only switch what they see on their own profile.
   final bool isAdmin;
+
+  /// With [isAdmin]: the full administrator of ONE school only (not the
+  /// system administrator).
+  final bool isBranchAdmin;
   const TeacherScope({
     this.isAdmin = false,
+    this.isBranchAdmin = false,
     this.restricted = false,
     this.allSections = false,
     this.subjects = const [],
@@ -10046,7 +12961,22 @@ class _ScopeGateState extends State<_ScopeGate> {
       _userDone = true;
       _update();
     });
-    _teacherSub = db.collection('teachers').doc(uid).snapshots().listen((d) async {
+    _watchTeacher();
+    activeBranch.addListener(_onBranchChanged);
+  }
+
+  // The teacher record lives in the school the person works in, which is only
+  // known a moment after sign-in (and changes if an administrator switches).
+  void _onBranchChanged() {
+    _teacherSub?.cancel();
+    _watchTeacher();
+  }
+
+  void _watchTeacher() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final db = FirebaseFirestore.instance;
+    _teacherSub = db.teachersCol.doc(uid).snapshots().listen((d) async {
       _teacher = d.data();
       if (_teacher == null) {
         // Added by the administrator: the record has its own id, so find it
@@ -10110,7 +13040,13 @@ class _ScopeGateState extends State<_ScopeGate> {
       }
     }
     if (!_ready) return;
-    if (role == 'student') {
+    if (role != 'student' &&
+        _user?['branchAdmin'] == true &&
+        '${_user?['branch'] ?? ''}'.trim().isNotEmpty) {
+      // full administrator of ONE school (not the system administrator)
+      teacherScope.value =
+      const TeacherScope(isAdmin: true, isBranchAdmin: true);
+    } else if (role == 'student') {
       teacherScope.value = TeacherScope(
         isStudent: true,
         studentId: _stuWatched,
@@ -10146,6 +13082,7 @@ class _ScopeGateState extends State<_ScopeGate> {
 
   @override
   void dispose() {
+    activeBranch.removeListener(_onBranchChanged);
     _userSub?.cancel();
     _teacherSub?.cancel();
     _stuSub?.cancel();
@@ -10249,7 +13186,7 @@ class _WaitingApprovalScreen extends StatelessWidget {
                           ? 'The administrator did not approve this account. '
                           'Please contact the school administrator.'
                           : 'Your account was created. An administrator must '
-                          'approve it before you can use Exam Manager. '
+                          'approve it before you can use Ma\'arif. '
                           'This page opens by itself once you are approved.',
                       textAlign: TextAlign.center,
                       style: const TextStyle(fontSize: 13.5)),
@@ -10645,6 +13582,24 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted && _selected != p) setState(() => _selected = p);
     });
   });
+
+  /// The school changed: close the pages that are open (they show the old
+  /// school); the dashboard re-reads itself (see _dashboard). The sidebar,
+  /// the account and the rest of the app stay as they are.
+  void _onSchoolChanged() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final nested = _nav.currentState;
+      if (nested != null) {
+        nested.popUntil((r) => r.isFirst); // computer / tablet
+      } else {
+        // phone: pages are pushed on the main navigator
+        final root = Navigator.of(context);
+        root.popUntil((r) => r.isFirst || r is! PageRoute);
+      }
+      setState(() => _selected = null);
+    });
+  }
   String? _selected; // AppPages.* of the open page (null = dashboard)
   bool _collapsed = false;
 
@@ -10693,7 +13648,31 @@ class _HomeScreenState extends State<HomeScreen> {
   );
 
   @override
+  void initState() {
+    super.initState();
+    activeBranch.addListener(_onSchoolChanged);
+    startBranchSync(); // which school does this person work in?
+  }
+
+  @override
+  void dispose() {
+    activeBranch.removeListener(_onSchoolChanged);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: branchReady,
+      builder: (context, ready, _) => ready
+          ? _buildHome(context)
+          : Scaffold(
+          appBar: _plainBar(),
+          body: const Center(child: CircularProgressIndicator())),
+    );
+  }
+
+  Widget _buildHome(BuildContext context) {
     return StreamBuilder<UserProfile>(
       stream: UserProfile.watchMine(),
       builder: (context, snap) {
@@ -10779,8 +13758,16 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _dashboard(List<_HomeItem> items, bool wide) => _HomeDashboard(
-      items: items, onOpen: (i) => _open(i, wide: wide), wide: wide);
+  Widget _dashboard(List<_HomeItem> items, bool wide) =>
+      ValueListenableBuilder<String>(
+        valueListenable: activeBranch,
+        builder: (_, branch, __) => KeyedSubtree(
+            key: ValueKey('dash-$branch'),
+            child: _HomeDashboard(
+                items: items,
+                onOpen: (i) => _open(i, wide: wide),
+                wide: wide)),
+      );
 
   // ---------- computer / tablet ----------
   Widget _wideShell(List<_HomeItem> items) {
@@ -10847,6 +13834,91 @@ class _HomeScreenState extends State<HomeScreen> {
 // ---------------------------------------------------------------------------
 // Sidebar (also used as the phone drawer)
 // ---------------------------------------------------------------------------
+/// The school under the app name in the sidebar. The administrator taps it
+/// to switch school or to set the schools / branches up; everybody else just
+/// sees the school they work in (only when the app has more than one).
+class _BranchSwitchButton extends StatefulWidget {
+  const _BranchSwitchButton();
+  @override
+  State<_BranchSwitchButton> createState() => _BranchSwitchButtonState();
+}
+
+class _BranchSwitchButtonState extends State<_BranchSwitchButton> {
+  bool _admin = false;
+  StreamSubscription<UserProfile>? _meSub;
+
+  @override
+  void initState() {
+    super.initState();
+    loadBranches();
+    _meSub = UserProfile.watchMine().listen((p) {
+      if (mounted) setState(() => _admin = p.isAdmin);
+    }, onError: (_) {});
+  }
+
+  @override
+  void dispose() {
+    _meSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AnimatedBuilder(
+      animation: Listenable.merge(
+          [knownBranches, activeBranch, mainSchoolName, myBranches]),
+      builder: (_, __) {
+        if (!_admin && knownBranches.value.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final multi = myBranches.value.length > 1;
+        final sys = _admin && isSystemAdmin;
+        final other = activeBranch.value.isNotEmpty;
+        final label = Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.apartment_rounded,
+              size: 15, color: other ? cs.primary : cs.onSurfaceVariant),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(shownBranchName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: other ? cs.primary : cs.onSurface)),
+          ),
+        ]);
+        if (!_admin && !multi) {
+          return Padding(padding: const EdgeInsets.only(top: 2), child: label);
+        }
+        final none = knownBranches.value.isEmpty && !multi;
+        return Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => sys || !multi
+                ? showBranchDialog(context)
+                : showMyBranchPicker(context),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Flexible(child: label),
+              const SizedBox(width: 8),
+              Icon(none ? Icons.add_business : Icons.autorenew,
+                  size: 15, color: cs.primary),
+              const SizedBox(width: 3),
+              Text(none ? 'Add school' : 'Switch',
+                  style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.primary)),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// "2026-2027  Switch" under the school name in the sidebar.
 class _YearSwitchButton extends StatefulWidget {
   const _YearSwitchButton();
@@ -11038,6 +14110,8 @@ class _HomeSidebar extends StatelessWidget {
                                     height: 1.2,
                                     fontWeight: FontWeight.w800)),
                           ),
+                          if (!teacherScope.value.isStudent)
+                            const _BranchSwitchButton(),
                           if (!teacherScope.value.isStudent)
                             const _YearSwitchButton(),
                         ],
@@ -11409,7 +14483,7 @@ class DisciplineRules {
   static List<String> actions = List.of(defaultActions);
 
   static DocumentReference<Map<String, dynamic>> get _doc =>
-      FirebaseFirestore.instance.collection('settings').doc('discipline');
+      FirebaseFirestore.instance.settingsDoc('discipline');
 
   /// Live copy of the saved lists (a list that was never saved keeps its
   /// default).
@@ -13081,7 +16155,14 @@ class SchoolLogoController extends ValueNotifier<SchoolLogo> {
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sub;
 
   DocumentReference<Map<String, dynamic>> get _doc =>
-      FirebaseFirestore.instance.collection('settings').doc('logo');
+      FirebaseFirestore.instance.settingsDoc('logo');
+
+  /// Re-reads the logo of the school that is open now.
+  void restart() {
+    _sub?.cancel();
+    _sub = null;
+    start();
+  }
 
   void start() {
     _sub ??= _doc.snapshots().listen(
@@ -13109,6 +16190,7 @@ class SchoolLogoController extends ValueNotifier<SchoolLogo> {
   /// document as hideSignUp and appName). Failures are ignored: the logo is
   /// still saved, it just will not show on the sign-in page.
   Future<void> mirrorToLogin([Uint8List? png]) async {
+    if (activeBranch.value.isNotEmpty) return; // sign-in page = main school
     final bytes = png ?? value.bytes;
     try {
       await FirebaseFirestore.instance.collection('public').doc('login').set({
@@ -13501,7 +16583,7 @@ const _kPartTypes = [
 
 /// The default name of the app, used until the administrator changes it in
 /// Settings > School > App name.
-const String kDefaultAppName = 'Exam Manager';
+const String kDefaultAppName = "Ma'arif";
 
 /// The name of the app as shown on the sign-in page, the home page and the
 /// Exam table. Signed-in users get it from settings/app; the sign-in page
@@ -14046,7 +17128,7 @@ class AppSettingsController extends ValueNotifier<AppSettings> {
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sub;
 
   DocumentReference<Map<String, dynamic>> get _doc =>
-      FirebaseFirestore.instance.collection('settings').doc('app');
+      FirebaseFirestore.instance.settingsDoc('app');
 
   /// Starts listening to the saved settings (called when somebody signs in).
   void start() {
@@ -14059,6 +17141,16 @@ class AppSettingsController extends ValueNotifier<AppSettings> {
       },
       onError: (e) => debugPrint('Settings could not be loaded: $e'),
     );
+  }
+
+  /// Re-reads the settings of the school that is open now (called when the
+  /// school is switched).
+  void restart() {
+    _sub?.cancel();
+    _sub = null;
+    // nothing is blanked: the new school's settings replace the old ones as
+    // soon as they arrive, so the menu never flashes
+    if (FirebaseAuth.instance.currentUser != null) start();
   }
 
   /// Stops listening and goes back to the defaults (called on sign out).
@@ -14127,7 +17219,7 @@ enum _ListKind { subject, form }
 class SchoolListsService {
   static final _db = FirebaseFirestore.instance;
   static DocumentReference<Map<String, dynamic>> get _settings =>
-      _db.collection('settings').doc('app');
+      _db.settingsDoc('app');
 
   /// Subjects whose exam heading / language is chosen by NAME
   /// (see ExamHeading.langFor), so they cannot be renamed.
@@ -14204,7 +17296,7 @@ class SchoolListsService {
     for (final col in ['teachers', 'users']) {
       QuerySnapshot<Map<String, dynamic>> snap;
       try {
-        snap = await _db.collection(col).get();
+        snap = await (col == 'teachers' ? _db.teachersCol : _db.collection(col)).get();
       } catch (_) {
         if (col == 'teachers') rethrow;
         continue;
@@ -15099,6 +18191,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     final ok = await _save({'appName': name}, 'App name saved');
     if (!ok) return;
+    if (activeBranch.value.isNotEmpty) return; // sign-in page = main school
     try {
       await FirebaseFirestore.instance
           .collection('public')
@@ -16587,7 +19680,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return <(String, List<Widget>)>[
         ('Users', <Widget>[const _PermissionsCard(part: 1)]),
         ('Default access', <Widget>[const _PermissionsCard(part: 2)]),
-        ('Sign up', <Widget>[_signUpCard(s)]),
+        if (isSystemAdmin) ('Sign up', <Widget>[_signUpCard(s)]), // shared sign-in page
       ];
     }
     if (id == 6) {
@@ -16675,7 +19768,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       stream: _waiting,
       builder: (context, snap) => _catTile(c,
           selected: selected,
-          badge: snap.hasError ? 0 : (snap.data?.docs.length ?? 0),
+          badge: snap.hasError
+              ? 0
+              : (snap.data?.docs
+              .where((d) => _userInOpenSchool(d.data()))
+              .length ??
+              0),
           onTap: tap),
     );
   }
@@ -16874,6 +19972,9 @@ class ImportPreview {
   final List<({String name, String cls, List<String> changes})> changed;
   final List<String> newSections;
   final int unchanged, skipped, noPhone;
+  // rows that could not be read as a student (class not recognised ...)
+  final int unreadable;
+  final List<String> samples;
   const ImportPreview({
     required this.newStudents,
     required this.changed,
@@ -16881,6 +19982,8 @@ class ImportPreview {
     required this.unchanged,
     required this.skipped,
     required this.noPhone,
+    this.unreadable = 0,
+    this.samples = const [],
   });
   bool get isEmpty =>
       newStudents.isEmpty && changed.isEmpty && newSections.isEmpty;
@@ -16888,6 +19991,27 @@ class ImportPreview {
 
 /// Lists what will change and asks for confirmation. true = save it.
 Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
+  if (p.isEmpty && p.unreadable > 0 && p.unchanged == 0) {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('No students could be read'),
+        content: SingleChildScrollView(
+          child: Text('${p.unreadable} rows in the file were not understood, '
+              'so nothing was saved.\n\n'
+              'Each row needs a class (1A, 2C, Form1 B ...) and the student '
+              'name. The class number must be one of the classes set in '
+              'Settings > Subjects & classes (${ExamService.forms.join(', ')}).'
+              '${p.samples.isEmpty ? '' : '\n\nFirst rows that were not read:\n${p.samples.join('\n')}'}'),
+        ),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+    return false;
+  }
   if (p.isEmpty) {
     await showDialog<void>(
       context: context,
@@ -17155,6 +20279,24 @@ class StudentInfo {
   /// Male / Female, the primary school, the EMIS ID, and how the student
   /// joined (Certificate / Transfer).
   final String gender, primarySchool, emisId, certificate;
+
+  /// Finance: this student pays no monthly fee.
+  final bool feeFree;
+
+  /// Finance: a standing monthly discount (0 = none). It is a percentage of
+  /// the class fee when [feeDiscountPercent] is true, otherwise an amount.
+  final double feeDiscount;
+  final bool feeDiscountPercent;
+
+  /// The monthly fee this student really pays, from the fee of the class.
+  double netFee(double base) {
+    if (feeFree) return 0.0;
+    if (feeDiscount <= 0) return base;
+    final off = feeDiscountPercent ? base * feeDiscount / 100 : feeDiscount;
+    final r = base - off;
+    return r > 0 ? r : 0.0;
+  }
+
   const StudentInfo(
       {required this.id,
         required this.name,
@@ -17167,6 +20309,9 @@ class StudentInfo {
         this.primarySchool = '',
         this.emisId = '',
         this.certificate = '',
+        this.feeFree = false,
+        this.feeDiscount = 0.0,
+        this.feeDiscountPercent = false,
         this.createdAt});
 
   /// For lists and reports: all numbers on one line, '' when there is none.
@@ -17485,6 +20630,7 @@ class StudentAccounts {
         'email': email,
         'phone': phone,
         'studentId': id,
+        if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
         if (form.isNotEmpty) 'form': form,
         'createdAt': FieldValue.serverTimestamp(),
       });
@@ -17769,6 +20915,25 @@ class SchoolService {
         }
       }
     }
+    // a person must be in ONE section only: a class that has the same student
+    // twice cannot be divided (the copies could land in different sections)
+    for (final c in chosen) {
+      final qs = await _students.where('sectionId', isEqualTo: c.id).get();
+      final seen = <String>{};
+      final twice = <String>{};
+      for (final d in qs.docs) {
+        final nm = '${d.data()['name'] ?? ''}'.trim();
+        final k = _personKey(nm);
+        if (k.isEmpty) continue;
+        if (!seen.add(k)) twice.add(nm);
+      }
+      if (twice.isNotEmpty) {
+        throw Exception('${SectionInfo.code(c.form, c.name)} has the same '
+            'student more than once (${twice.take(5).join(', ')}'
+            '${twice.length > 5 ? ', ...' : ''}). Remove the duplicates '
+            'first (the Duplicates button shows them), then divide.');
+      }
+    }
 
     var total = 0;
     for (final c in chosen) {
@@ -17830,6 +20995,11 @@ class SchoolService {
     for (final d in stu.docs) {
       final m = d.data();
       (names['${m['sectionId']}'] ??= []).add('${m['name'] ?? ''}');
+    }
+    // each student once per section (a copy kept from the whole class is
+    // not listed again)
+    for (final k in names.keys.toList()) {
+      names[k] = _onePerPerson(names[k]!);
     }
     // Sections only (divided classes), not whole undivided classes.
     final list = secs.docs
@@ -17909,8 +21079,9 @@ class SchoolService {
       final m = d.data();
       (names['${m['sectionId']}'] ??= []).add('${m['name'] ?? ''}');
     }
-    for (final l in names.values) {
-      l.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    for (final k in names.keys.toList()) {
+      names[k] = _onePerPerson(names[k]!)
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
     }
     secs.sort((a, b) {
       final c = a.form.compareTo(b.form);
@@ -18291,8 +21462,16 @@ class SchoolService {
   static String? _normForm(String raw) {
     final m = RegExp(r'\d+').firstMatch(raw);
     if (m == null) return null;
-    final f = 'Form${int.parse(m[0]!)}';
-    return ExamService.forms.contains(f) ? f : null;
+    final n = int.parse(m[0]!);
+    final f = 'Form$n';
+    if (ExamService.forms.contains(f)) return f;
+    // The school may call its classes something else ("Form 1", "Grade 1"):
+    // match by the number so the rows are not thrown away.
+    for (final x in ExamService.forms) {
+      final d = RegExp(r'\d+').firstMatch(x);
+      if (d != null && int.parse(d[0]!) == n) return x;
+    }
+    return null;
   }
 
   /// Reads a CSV text (comma, semicolon or tab separated).
@@ -18404,11 +21583,12 @@ class SchoolService {
 
     final rows = <List<String>>[];
     for (final r
-    in RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true).allMatches(sheet)) {
+    in RegExp(r'<row\b[^>]*?(?:/>|>(.*?)</row>)', dotAll: true)
+        .allMatches(sheet)) {
       final cells = <int, String>{};
       var maxCol = -1;
       for (final c in RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true)
-          .allMatches(r[1]!)) {
+          .allMatches(r[1] ?? '')) {
         final attrs = c[1] ?? '';
         final inner = c[2] ?? '';
         final ref = RegExp(r'\br="([A-Za-z]+)\d+"').firstMatch(attrs)?.group(1);
@@ -18528,6 +21708,8 @@ class SchoolService {
       secLabel[d.id] = SectionInfo.code(
           '${m['form'] ?? ''}', '${m['name'] ?? ''}');
     }
+    // 'form|A|person' -> the section (1A-B) that already has this student
+    final classPeople = <String, String>{};
     // student name (lower case) -> every class that already has this name
     final nameClasses = <String, Set<String>>{};
     for (final d in stuSnap.docs) {
@@ -18538,6 +21720,10 @@ class SchoolService {
       (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty);
       final meta = secMeta['${m['sectionId']}'];
       if (meta != null && meta.name.contains('-')) {
+        classPeople.putIfAbsent(
+            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|'
+                '${_personKey('${m['name'] ?? ''}')}',
+                () => secLabel['${m['sectionId']}'] ?? '');
         classStudents.putIfAbsent(
             '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm',
                 () => (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty));
@@ -18768,6 +21954,8 @@ class SchoolService {
     final pvChanged = <({String name, String cls, List<String> changes})>[];
     final pvSections = <String>[];
     var detailsUpdated = 0;
+    var unreadable = 0;
+    final unreadableSamples = <String>[];
 
     // A student that is already saved: only what is new or different in the
     // file is written (an empty cell never erases saved data).
@@ -18843,7 +22031,14 @@ class SchoolService {
           skipCols: skipCols,
           nameCol: nameCol);
       if (parsed == null) {
-        if (i > 0) skipped++; // the first row is normally the header
+        if (i > 0) {
+          skipped++; // the first row is normally the header
+          unreadable++;
+          if (unreadableSamples.length < 3) {
+            unreadableSamples.add(
+                row.where((c) => c.trim().isNotEmpty).take(5).join(' | '));
+          }
+        }
         continue;
       }
       final form = parsed.form;
@@ -18866,6 +22061,24 @@ class SchoolService {
           continue;
         }
       }
+      // A person is in ONE section of a class only (1A-A or 1A-B, not both)
+      if (name.isNotEmpty && section.contains('-')) {
+        final pk = '$form|${section.split('-').first.toUpperCase()}|'
+            '${_personKey(name)}';
+        final here = SectionInfo.code(form, section);
+        final owner = classPeople[pk];
+        if (owner != null && owner != here) {
+          skipped++;
+          dups.add(ImportDuplicate(
+            name: name,
+            className: here,
+            allClasses: [owner],
+            skipped: true,
+          ));
+          continue;
+        }
+        classPeople[pk] = here;
+      }
       String? id = secIds[key];
       if (id == null) {
         final ref = _sections.doc();
@@ -18882,7 +22095,14 @@ class SchoolService {
         }));
       }
       final String sid = id;
-      if (name.isEmpty) continue; // a section with no student on this row
+      if (name.isEmpty) {
+        unreadable++;
+        if (unreadableSamples.length < 3) {
+          unreadableSamples.add(
+              row.where((c) => c.trim().isNotEmpty).take(5).join(' | '));
+        }
+        continue; // a section with no student on this row
+      }
       final thisClass = SectionInfo.code(form, section);
       final lname = name.toLowerCase();
       final phones = phonesOfRow(row);
@@ -18953,8 +22173,14 @@ class SchoolService {
         unchanged: unchanged,
         skipped: skipped,
         noPhone: noPhone,
+        unreadable: unreadable,
+        samples: unreadableSamples,
       ));
       if (!ok) return null; // cancelled: nothing was saved
+    } else if (writes.isEmpty && unchanged == 0 && unreadable > 0) {
+      throw Exception('No students could be read from the file (${unreadable} '
+          'rows). Each row needs a class (1A, 2C ...) and a student name, and '
+          'the class must exist in Settings > Subjects & classes.');
     }
     for (var i = 0; i < writes.length; i += 400) {
       final batch = _db.batch();
@@ -18986,6 +22212,28 @@ class SchoolService {
     final st = await _students.where('sectionId', isEqualTo: id).get();
     final at = await _attendance.where('sectionId', isEqualTo: id).get();
     final label = (await _sectionLabels())[id] ?? '';
+    // copies of the class and of its students are kept first, so they can be
+    // restored (the attendance records of the class are not kept)
+    final secDoc = await _sections.doc(id).get();
+    if (secDoc.exists) {
+      await _db.yearCol('deletedSections').doc(id).set({
+        ...secDoc.data()!,
+        'deletedAt': FieldValue.serverTimestamp(),
+        'deletedBy': _uid,
+      });
+    }
+    for (var i = 0; i < st.docs.length; i += 400) {
+      final bk = _db.batch();
+      for (final d in st.docs.skip(i).take(400)) {
+        bk.set(_db.yearCol('deletedStudents').doc(d.id), {
+          ...d.data(),
+          'deletedReason': 'deleted',
+          'deletedAt': FieldValue.serverTimestamp(),
+          'deletedBy': _uid,
+        });
+      }
+      await bk.commit();
+    }
     final batch = _db.batch();
     for (final d in [...st.docs, ...at.docs]) {
       batch.delete(d.reference);
@@ -19015,6 +22263,11 @@ class SchoolService {
             name: d.data()['name'] ?? '',
             sectionId: sectionId,
             studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
+            feeFree: d.data()['feeFree'] == true,
+            feeDiscount: d.data()['feeDiscount'] is num
+                ? (d.data()['feeDiscount'] as num).toDouble()
+                : 0.0,
+            feeDiscountPercent: d.data()['feeDiscountPercent'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ];
     // the same student saved twice in this section is listed once
@@ -19077,7 +22330,64 @@ class SchoolService {
     return no;
   }
 
+  /// A person may be in ONE section of a class only (in the sections of the
+  /// exam on screen): throws when one of [names] is already in another
+  /// section (1A-B) of the class of [sectionId], or twice in [names].
+  /// Only divided sections are checked.
+  Future<void> _checkNames(String sectionId, Iterable<String> names,
+      {String? exceptId}) async {
+    final secs = (await _sections.get()).docs.map(SectionInfo.fromDoc).toList();
+    SectionInfo? target;
+    for (final x in secs) {
+      if (x.id == sectionId) target = x;
+    }
+    if (target == null || !target.isSub) return;
+    final t = target;
+    final sibs = {
+      for (final x in secs)
+        if (x.isSub && x.form == t.form && x.classKey == t.classKey) x.id: x
+    };
+    final ids = sibs.keys.toList();
+    final taken = <String, String>{}; // person -> the section that has them
+    for (var i = 0; i < ids.length; i += 30) {
+      final q = await _students
+          .where('sectionId', whereIn: ids.skip(i).take(30).toList())
+          .get();
+      for (final d in q.docs) {
+        if (d.id == exceptId) continue;
+        final k = _personKey('${d.data()['name'] ?? ''}');
+        if (k.isEmpty) continue;
+        taken.putIfAbsent(
+            k, () => sibs['${d.data()['sectionId'] ?? ''}']?.fullName ?? '');
+      }
+    }
+    final exam = appSettings.value.currentExam;
+    for (final n in names) {
+      final k = _personKey(n);
+      if (k.isEmpty) continue;
+      final where = taken[k];
+      if (where != null) {
+        throw Exception('"${n.trim()}" is already in $where'
+            '${exam.isEmpty ? '' : ' ($exam)'}. A student can be in only '
+            'one section of a class.');
+      }
+      taken[k] = t.fullName;
+    }
+  }
+
+  /// Renaming must not make the student a duplicate of another one.
+  Future<void> _checkRename(String id, String name) async {
+    Map<String, dynamic>? m;
+    try {
+      m = (await _students.doc(id).get()).data();
+    } catch (_) {}
+    if (m == null) return;
+    if (_personKey('${m['name'] ?? ''}') == _personKey(name)) return;
+    await _checkNames('${m['sectionId'] ?? ''}', [name], exceptId: id);
+  }
+
   Future<void> addStudents(String sectionId, List<String> names) async {
+    await _checkNames(sectionId, names);
     final nos = await freshStudentNos(names.length);
     var k = 0;
     final batch = _db.batch();
@@ -19101,6 +22411,7 @@ class SchoolService {
   /// Adds students that may have a phone number. Returns the new ids.
   Future<List<String>> addStudentsWithPhones(
   String sectionId, List<({String name, String phone})> list) async {
+  await _checkNames(sectionId, [for (final e in list) e.name]);
   final batch = _db.batch();
   final ids = <String>[];
   final nos = await freshStudentNos(list.length);
@@ -19146,6 +22457,7 @@ Future<String> addStudentFull({
   String emisId = '',
   String certificate = '',
 }) async {
+  await _checkNames(sectionId, [name]);
   final phones = phonesIn(phoneText);
   final custom = studentNo.trim();
   final no = custom.isNotEmpty
@@ -19184,6 +22496,16 @@ Future<void> deleteStudent(String id) async {
   try {
     m = (await _students.doc(id).get()).data();
   } catch (_) {}
+  // a copy is kept first, so the student can be restored
+  // (Settings > Activity log > Students activity > Deleted > Restore)
+  if (m != null) {
+    await _db.yearCol('deletedStudents').doc(id).set({
+      ...m,
+      'deletedReason': 'deleted',
+      'deletedAt': FieldValue.serverTimestamp(),
+      'deletedBy': _uid,
+    });
+  }
   await _students.doc(id).delete();
   if (m == null) return;
   await logStudentEvents([
@@ -19197,15 +22519,18 @@ Future<void> deleteStudent(String id) async {
 }
 
 /// Edit: changes the name of a student.
-Future<void> renameStudent(String id, String name) =>
-    _students.doc(id).update({
-      'name': name.trim(),
-      'updatedBy': _uid,
-      'updatedAt': FieldValue.serverTimestamp(),
-    });
+Future<void> renameStudent(String id, String name) async {
+  await _checkRename(id, name);
+  await _students.doc(id).update({
+    'name': name.trim(),
+    'updatedBy': _uid,
+    'updatedAt': FieldValue.serverTimestamp(),
+  });
+}
 
 /// Edit: name + phone numbers. The first number is the username/password.
-Future<void> updateStudent(String id, String name, String phoneText) {
+Future<void> updateStudent(String id, String name, String phoneText) async {
+  await _checkRename(id, name);
   final phones = phonesIn(phoneText);
   return _students.doc(id).update({
     'name': name.trim(),
@@ -19223,6 +22548,9 @@ Future<void> moveStudent(String id, String newSectionId) async {
   try {
     m = (await _students.doc(id).get()).data();
   } catch (_) {}
+  if (m != null && '${m['sectionId'] ?? ''}' != newSectionId) {
+    await _checkNames(newSectionId, ['${m['name'] ?? ''}'], exceptId: id);
+  }
   await _students.doc(id).update({
     'sectionId': newSectionId,
     'updatedBy': _uid,
@@ -19258,6 +22586,11 @@ Stream<List<StudentInfo>> watchAllStudents() =>
             primarySchool: '${d.data()['primarySchool'] ?? ''}'.trim(),
             emisId: '${d.data()['emisId'] ?? ''}'.trim(),
             certificate: '${d.data()['certificate'] ?? ''}'.trim(),
+            feeFree: d.data()['feeFree'] == true,
+            feeDiscount: d.data()['feeDiscount'] is num
+                ? (d.data()['feeDiscount'] as num).toDouble()
+                : 0.0,
+            feeDiscountPercent: d.data()['feeDiscountPercent'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ]);
 
@@ -19690,6 +23023,65 @@ sub: true, matches: matches[s.id] ?? const []),
 );
 }
 
+/// Puts EVERY class of the exam on screen back to one whole class (1A-A,
+/// 1A-B ... become 1A again). Only this exam is changed: the other exams keep
+/// their own sections (each exam has its own division / undivision).
+Future<void> _undivideAll() async {
+final exam = appSettings.value.currentExam;
+final messenger = ScaffoldMessenger.of(context);
+final List<SectionInfo> secs;
+try {
+secs = await _service.watchSections().first;
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('Could not read the sections: $e')));
+return;
+}
+final divided = secs.where((x) => x.isSub).length;
+if (divided == 0) {
+messenger.showSnackBar(
+SnackBar(content: Text('No class of "$exam" is divided.')));
+return;
+}
+if (!mounted) return;
+final ok = await showDialog<bool>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: Text('Undivide all classes of $exam?'),
+content: Text('The $divided divided sections of "$exam" become whole '
+'classes again (1A-A, 1A-B ... back to 1A) and their students go back '
+'to the class. The other exams keep their own sections. You can '
+'divide again later.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(ctx, true),
+child: const Text('Undivide')),
+],
+),
+);
+if (ok != true || !mounted) return;
+messenger.showSnackBar(const SnackBar(
+content: Text('Undividing the classes...'),
+duration: Duration(seconds: 30)));
+try {
+final moved = await ExamLayoutService.resetToUndivided();
+// keep it as the own layout of this exam
+await ExamLayoutService.save(exam);
+messenger.hideCurrentSnackBar();
+messenger.showSnackBar(SnackBar(
+content: Text('"$exam": $divided sections undivided'
+'${moved > 0 ? ', $moved students moved back to their class' : ''}.')));
+} catch (e) {
+messenger.hideCurrentSnackBar();
+messenger.showSnackBar(SnackBar(
+content: Text('Could not undivide: '
+'${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
 @override
 Widget build(BuildContext context) {
 final service = _service;
@@ -19704,7 +23096,7 @@ const Text('Sections'),
 // choose which exam's sections to work with (the sections
 // switch with the exam)
 PopupMenuButton<String>(
-enabled: isSystemAdmin, // only the administrator switches
+enabled: isSchoolAdmin, // only the administrator switches
 tooltip: 'Choose the exam whose sections you want',
 padding: EdgeInsets.zero,
 shape: RoundedRectangleBorder(
@@ -19735,13 +23127,29 @@ _SectionsTools(service: service),
 const SizedBox(width: 8),
 ],
 ),
-floatingActionButton: FloatingActionButton.extended(
+floatingActionButton: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.end,
+children: [
+// every class of this exam back to one whole class
+if (isSchoolAdmin)
+FloatingActionButton.extended(
+heroTag: 'undivideAll',
+onPressed: _undivideAll,
+icon: const Icon(Icons.call_merge),
+label: const Text('Undivide all'),
+),
+if (isSchoolAdmin) const SizedBox(height: 10),
+FloatingActionButton.extended(
+heroTag: 'divideClass',
 onPressed: () => showDialog(
 context: context,
 builder: (_) => DivideDialog(service: service),
 ),
 icon: const Icon(Icons.call_split),
 label: const Text('Divide class'),
+),
+],
 ),
 body: Column(
 children: [
@@ -20616,14 +24024,16 @@ State<_SectionsTools> createState() => _SectionsToolsState();
 class _SectionsToolsState extends State<_SectionsTools> {
 bool _busy = false;
 
-/// Removes students that appear twice in the same class (the extra copy
-/// is first saved in the "deletedStudents" backup collection).
-Future<void> _fixDuplicates() async {
+/// Shows the students that are in two different sections of one class (for
+/// example 1A-A and 1A-B) in the exam on screen. Only shows: nothing is
+/// changed, and the other exams are not looked at.
+Future<void> _showDuplicates() async {
 final messenger = ScaffoldMessenger.of(context);
+final exam = appSettings.value.currentExam;
 setState(() => _busy = true);
-int n;
+final List<({String cls, String name, List<String> sections})> list;
 try {
-n = await ExamLayoutService.removeDuplicateStudents(remove: false);
+list = await ExamLayoutService.sectionDuplicates();
 } catch (e) {
 if (mounted) setState(() => _busy = false);
 messenger.showSnackBar(SnackBar(
@@ -20631,42 +24041,57 @@ content: Text('${'$e'.replaceFirst('Exception: ', '')}')));
 return;
 }
 if (mounted) setState(() => _busy = false);
-if (n == 0) {
-messenger.showSnackBar(
-const SnackBar(content: Text('No duplicate students found.')));
+if (!mounted) return;
+if (list.isEmpty) {
+messenger.showSnackBar(SnackBar(
+content: Text('No student of "$exam" is in two sections of a class.')));
 return;
 }
-if (!mounted) return;
-final ok = await showDialog<bool>(
+final byClass = <String, List<({String cls, String name, List<String> sections})>>{};
+for (final d in list) {
+(byClass[d.cls] ??= []).add(d);
+}
+await showDialog<void>(
 context: context,
 builder: (ctx) => AlertDialog(
-title: const Text('Remove duplicate students?'),
-content: Text('$n students appear twice in the same class. One copy '
-'of each is kept (the one with a login or a student number) and '
-'the extra copy is removed. The removed copies are saved in the '
-'backup collection "deletedStudents".'),
+title: Text('Duplicate students in $exam'),
+content: SizedBox(
+width: 440,
+height: 420,
+child: ListView(children: [
+Padding(
+padding: const EdgeInsets.only(bottom: 8),
+child: Text(
+'${list.length} students are in more than one section of the '
+'same class in "$exam". The other exams are not included. '
+'Nothing was changed.',
+style: const TextStyle(fontSize: 12.5, color: Colors.black54)),
+),
+for (final e in byClass.entries) ...[
+Padding(
+padding: const EdgeInsets.only(top: 8, bottom: 2),
+child: Text('Class ${e.key} · ${e.value.length}',
+style: const TextStyle(
+fontWeight: FontWeight.w800, fontSize: 13.5)),
+),
+for (final d in e.value)
+ListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+leading: const Icon(Icons.content_copy,
+size: 18, color: Color(0xFFEF6C00)),
+title: Text(d.name),
+subtitle: Text('In: ${d.sections.join('  ·  ')}'),
+),
+],
+]),
+),
 actions: [
 TextButton(
-onPressed: () => Navigator.pop(ctx, false),
-child: const Text('Cancel')),
-FilledButton(
-onPressed: () => Navigator.pop(ctx, true),
-child: Text('Remove $n')),
+onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
 ],
 ),
 );
-if (ok != true || !mounted) return;
-setState(() => _busy = true);
-try {
-final r = await ExamLayoutService.removeDuplicateStudents(remove: true);
-messenger.showSnackBar(
-SnackBar(content: Text('Removed $r duplicate students')));
-} catch (e) {
-messenger.showSnackBar(SnackBar(
-content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
-} finally {
-if (mounted) setState(() => _busy = false);
-}
 }
 
 Future<void> _download() async {
@@ -20920,6 +24345,13 @@ tooltip: 'Print sections',
 icon: Icons.print,
 color: const Color(0xFF546E7A),
 onTap: _printAll,
+),
+_BarAction(
+label: 'Duplicates',
+tooltip: 'Show students that are in two sections of a class (this exam)',
+icon: Icons.content_copy,
+color: const Color(0xFFEF6C00),
+onTap: _showDuplicates,
 ),
 _BarAction(
 label: 'Delete all',
@@ -21637,7 +25069,30 @@ if (free.length != 1) continue; // unclear: leave both students alone
 used.add(free.first.id);
 pairs.add((from: free.first, to: s));
 }
-if (pairs.isEmpty) {
+// the SAME student saved twice inside one section (e.g. one copy with an
+// ID and one without): keep the fullest record, remove the other
+final inPairs = {for (final p in pairs) p.from.id};
+final bySame = <String, List<StudentInfo>>{};
+for (final s in all) {
+if (inPairs.contains(s.id) || !secById.containsKey(s.sectionId)) continue;
+bySame.putIfAbsent('${s.sectionId}|${norm(s.name)}', () => []).add(s);
+}
+int score(StudentInfo s) =>
+(s.studentNo.isNotEmpty ? 4 : 0) +
+(s.accountUid.isNotEmpty ? 2 : 0) +
+(s.phoneText.isNotEmpty ? 1 : 0);
+final same = <({StudentInfo keep, List<StudentInfo> drop})>[];
+for (final g in bySame.values) {
+if (g.length < 2) continue;
+final l = [...g]..sort((a, b) {
+final c = score(b).compareTo(score(a));
+if (c != 0) return c;
+return (a.createdAt ?? DateTime(2100)).compareTo(b.createdAt ?? DateTime(2100));
+});
+same.add((keep: l.first, drop: l.sublist(1)));
+}
+final sameCount = same.fold<int>(0, (a, g) => a + g.drop.length);
+if (pairs.isEmpty && same.isEmpty) {
 _toast('No duplicate students found.');
 return;
 }
@@ -21645,19 +25100,26 @@ final ok = await showDialog<bool>(
 context: context,
 builder: (ctx) => AlertDialog(
 title: const Text('Merge duplicate students?'),
-content: Text('${pairs.length} students exist twice: once in a '
-'divided section (like 1A - Section A, no phone) and once in the '
-'whole class (like 1A, with a phone).\n\n'
-'The phone number will be copied to the student in the section, '
-'and the copy in the whole class will be deleted. This cannot be '
-'undone.'),
+content: Text([
+if (pairs.isNotEmpty)
+'${pairs.length} students exist twice: once in a divided section '
+'(like 1A - Section A, no phone) and once in the whole class '
+'(like 1A, with a phone). The phone number is copied to the student '
+'in the section and the copy in the whole class is deleted.',
+if (sameCount > 0)
+'$sameCount students are saved twice in the SAME section (for '
+'example one copy with an ID and one without). The fullest record '
+'is kept (ID, phone, login) and the other is deleted. A copy that '
+'already has marks or payments is left alone.',
+'This cannot be undone.',
+].join('\n\n')),
 actions: [
 TextButton(
 onPressed: () => Navigator.pop(ctx, false),
 child: const Text('Cancel')),
 FilledButton(
 onPressed: () => Navigator.pop(ctx, true),
-child: Text('Merge ${pairs.length}')),
+child: Text('Merge ${pairs.length + sameCount}')),
 ],
 ),
 );
@@ -21688,7 +25150,64 @@ batch.delete(col.doc(p.from.id));
 }
 await batch.commit();
 }
-_toast('Merged ${pairs.length} students.');
+// same-section duplicates
+var removed = 0, skipped = 0;
+Future<bool> hasData(String id) async {
+for (final c in ['results', 'payments']) {
+final q = await db
+    .yearCol(c)
+    .where('studentId', isEqualTo: id)
+    .limit(1)
+    .get();
+if (q.docs.isNotEmpty) return true;
+}
+return false;
+}
+
+for (final g in same) {
+final del = <StudentInfo>[];
+for (final d in g.drop) {
+if (await hasData(d.id)) {
+skipped++;
+} else {
+del.add(d);
+}
+}
+if (del.isEmpty) continue;
+final k = g.keep;
+final src = del.firstWhere(
+(d) => d.phoneText.isNotEmpty || d.accountUid.isNotEmpty,
+orElse: () => del.first);
+final batch = db.batch();
+final fill = <String, dynamic>{
+if (k.studentNo.isEmpty && src.studentNo.isNotEmpty)
+'studentNo': src.studentNo,
+if (k.phoneText.isEmpty && src.phoneText.isNotEmpty) ...{
+'phone': src.phones.isNotEmpty ? src.phones.first : src.phone,
+'phones': src.phones.isNotEmpty ? src.phones : [src.phone],
+'username': src.phones.isNotEmpty ? src.phones.first : src.phone,
+},
+if (k.accountUid.isEmpty && src.accountUid.isNotEmpty)
+'accountUid': src.accountUid,
+};
+if (fill.isNotEmpty) {
+batch.update(col.doc(k.id), {
+...fill,
+'updatedAt': FieldValue.serverTimestamp(),
+});
+if (fill['accountUid'] != null) {
+batch.set(db.collection('users').doc('${fill['accountUid']}'),
+{'studentId': k.id}, SetOptions(merge: true));
+}
+}
+for (final d in del) {
+batch.delete(col.doc(d.id));
+}
+await batch.commit();
+removed += del.length;
+}
+_toast('Merged ${pairs.length + removed} students'
+'${skipped > 0 ? ' ($skipped left: they already have marks or payments)' : ''}.');
 } catch (e) {
 _toast('Failed: ${_err(e)}');
 } finally {
@@ -23058,19 +26577,27 @@ State<_StudentFinanceBody> createState() => _StudentFinanceBodyState();
 }
 
 class _StudentFinanceBodyState extends State<_StudentFinanceBody> {
-late final Future<({double fee, Stream<List<_Pay>> stream})> _info = _load();
+late final Future<({double fee, DateTime? since, Stream<List<_Pay>> stream})> _info = _load();
 
-Future<({double fee, Stream<List<_Pay>> stream})> _load() async {
+Future<({double fee, DateTime? since, Stream<List<_Pay>> stream})> _load() async {
 final fs = FirebaseFirestore.instance;
 var fee = 0.0;
+DateTime? since;
 try {
 final st = await fs.yearCol('students').doc(widget.studentId).get();
+since = (st.data()?['createdAt'] as Timestamp?)?.toDate();
 final sid = '${st.data()?['sectionId'] ?? ''}';
 if (sid.isNotEmpty) {
 final sec = await fs.yearCol('sections').doc(sid).get();
 if (sec.exists) {
 fee = appSettings.value.monthlyFees[SectionInfo.fromDoc(sec).form] ??
 0.0;
+final dv = st.data()?['feeDiscount'];
+final off = dv is num ? dv.toDouble() : 0.0;
+if (off > 0) {
+final cut = st.data()?['feeDiscountPercent'] == true ? fee * off / 100 : off;
+fee = fee - cut > 0 ? fee - cut : 0.0;
+}
 }
 }
 } catch (_) {}
@@ -23084,7 +26611,7 @@ final stream = fs
     .where('studentId', whereIn: ids)
     .snapshots()
     .map((q) => [for (final d in q.docs) _Pay.fromDoc(d)]);
-return (fee: fee, stream: stream);
+return (fee: fee, since: since, stream: stream);
 }
 
 Widget _stat(String label, String value, Color color) => Expanded(
@@ -23118,13 +26645,14 @@ TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c)),
 
 @override
 Widget build(BuildContext context) {
-return FutureBuilder<({double fee, Stream<List<_Pay>> stream})>(
+return FutureBuilder<({double fee, DateTime? since, Stream<List<_Pay>> stream})>(
 future: _info,
 builder: (context, info) {
 if (!info.hasData) {
 return const Center(child: CircularProgressIndicator());
 }
 final fee = info.data!.fee;
+final since = info.data!.since;
 return StreamBuilder<List<_Pay>>(
 stream: info.data!.stream,
 builder: (context, snap) {
@@ -23153,6 +26681,11 @@ if (keys.isNotEmpty) {
 y = int.tryParse(keys.first.substring(0, 4)) ?? now.year;
 m = int.tryParse(keys.first.substring(5, 7)) ?? now.month;
 }
+// charged from the month the student was added, even without a record
+if (since != null && since.year * 12 + since.month < y * 12 + m) {
+y = since.year;
+m = since.month;
+}
 final months = <String>[];
 while (y * 12 + m <= now.year * 12 + now.month &&
 months.length < 120) {
@@ -23173,8 +26706,13 @@ final d = fee - paidOf(k) - discOf(k);
 return fee > 0 && d > 0 ? d : 0.0;
 }
 
-final totalPaid = months.fold(0.0, (a, k) => a + paidOf(k));
-final totalDue = months.fold(0.0, (a, k) => a + dueOf(k));
+final openList = byMonth[_kOpening] ?? const <_Pay>[];
+final openCharge = openList.fold(0.0, (a, p) => a + p.charge);
+final openPaid = openList.fold(0.0, (a, p) => a + p.amount + p.discount);
+final openDue = openCharge - openPaid > 0 ? openCharge - openPaid : 0.0;
+final totalPaid = months.fold(0.0, (a, k) => a + paidOf(k)) +
+openList.fold(0.0, (a, p) => a + p.amount);
+final totalDue = months.fold(0.0, (a, k) => a + dueOf(k)) + openDue;
 return ListView(
 padding: const EdgeInsets.fromLTRB(12, 14, 12, 24),
 children: [
@@ -25307,6 +28845,8 @@ final t = teacherScope.value;
 final st = appSettings.value;
 final out = <_ExamView>[];
 for (final e in data.keys) {
+// only the current / active exam
+if (st.currentExam.isNotEmpty && e != st.currentExam) continue;
 final open = st.isExamOpen(e);
 if (t.restricted && !open) continue;
 final entry = _cheatOf(e);
@@ -25341,10 +28881,44 @@ return out;
 
 String _f1(double v) => _fmtMark(double.parse(v.toStringAsFixed(1)));
 
+/// Tells which exam the Results / Exam attendance tabs are showing.
+Widget _examBadge() => Padding(
+padding: const EdgeInsets.only(bottom: 10),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Container(
+padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+decoration: BoxDecoration(
+color: const Color(0xFFE3F2FD),
+borderRadius: BorderRadius.circular(20),
+),
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+const Icon(Icons.assignment_outlined,
+size: 15, color: Color(0xFF1565C0)),
+const SizedBox(width: 6),
+Text('Exam: ${appSettings.value.currentExam}',
+style: const TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w700,
+color: Color(0xFF1565C0))),
+]),
+),
+),
+);
+
 /// Every register (any section, any date) that has a mark for this
 /// student. Queries one field path, so no extra Firestore index is needed.
-Future<List<_AttEntry>> _loadAttendance() =>
-_loadAttendanceOf(widget.student.id);
+Future<List<_AttEntry>> _loadAttendance() async {
+final all = await _loadAttendanceOf(widget.student.id);
+final cur = appSettings.value.currentExam;
+// only the registers of the current / active exam
+return cur.isEmpty
+? all
+    : [
+for (final e in all)
+if (e.belongsToExam(cur)) e
+];
+}
 
 DateTime? _parse(String k) {
 try {
@@ -26710,7 +30284,8 @@ child: _smallBtn(Icons.add, 'Add exam result',
 ),
 );
 if (views.isEmpty) {
-final empty = _msg('No results yet for this student.',
+final empty = _msg(
+'No results yet for this student in ${appSettings.value.currentExam}.',
 Icons.emoji_events_outlined);
 if (!_admin) return empty;
 return ListView(
@@ -26727,6 +30302,7 @@ child: ListView(
 physics: const AlwaysScrollableScrollPhysics(),
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
+_examBadge(),
 if (_admin) addBtn,
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
@@ -26752,6 +30328,7 @@ return const Center(child: CircularProgressIndicator());
 return ListView(
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
+_examBadge(),
 if (_admin)
 Padding(
 padding: const EdgeInsets.only(bottom: 12),
@@ -27311,9 +30888,11 @@ onSelected: (_) => setState(() => _filter = f),
 ),
 ];
 if (shown.isEmpty) {
-children.add(const Padding(
-padding: EdgeInsets.all(24),
-child: Center(child: Text('No attendance records.')),
+children.add(Padding(
+padding: const EdgeInsets.all(24),
+child: Center(
+child: Text(
+'No attendance records in ${appSettings.value.currentExam}.')),
 ));
 }
 // Short list: ONE row per day (the subjects of that day are joined).
@@ -31794,12 +35373,18 @@ return cur.isEmpty ? n : '$cur $n';
 
 /// One payment (Firestore: payments/{id}). `month` is the fee month it pays
 /// for ("2026-11"); `date` is the day the money was received.
+/// "Month" key of the balance a student owed before the fees were recorded
+/// here (added with "Add previous balance"). Payments made against it use the
+/// same key.
+const String _kOpening = 'opening-balance';
+
 class _Pay {
 final String id, studentId, month, method, note, date;
 final double amount; // money received
 final double discount; // amount forgiven for this month
+final double charge; // previous balance added (month == _kOpening only)
 const _Pay(this.id, this.studentId, this.month, this.method, this.note,
-this.date, this.amount, {this.discount = 0.0});
+this.date, this.amount, {this.discount = 0.0, this.charge = 0.0});
 
 factory _Pay.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
 final m = d.data() ?? {};
@@ -31813,6 +35398,7 @@ d.id,
 '${m['date'] ?? ''}',
 a is num ? a.toDouble() : 0.0,
 discount: m['discount'] is num ? (m['discount'] as num).toDouble() : 0.0,
+charge: m['charge'] is num ? (m['charge'] as num).toDouble() : 0.0,
 );
 }
 }
@@ -31950,11 +35536,12 @@ FilledButton(onPressed: _submit, child: const Text('Save')),
 }
 
 class _SettleInput {
-final double discount, amount;
+final double discount, amount, addPrev;
 final String method, note;
 final DateTime date;
 const _SettleInput(
-this.discount, this.amount, this.method, this.date, this.note);
+this.discount, this.amount, this.method, this.date, this.note,
+{this.addPrev = 0.0});
 }
 
 /// "Modify" screen of a payment: shows the previous due and current due and
@@ -31977,6 +35564,7 @@ State<_SettleDialog> createState() => _SettleDialogState();
 
 class _SettleDialogState extends State<_SettleDialog> {
 final _discount = TextEditingController();
+final _addPrev = TextEditingController();
 late final _amount =
 TextEditingController(text: _commaNum(widget.prevDue + widget.currDue));
 final _note = TextEditingController();
@@ -31988,6 +35576,7 @@ String? _error;
 @override
 void dispose() {
 _discount.dispose();
+_addPrev.dispose();
 _amount.dispose();
 _note.dispose();
 super.dispose();
@@ -31998,9 +35587,11 @@ _parseMoney(c.text) ?? 0.0;
 
 double get _disc => _num(_discount);
 
+double get _extraPrev => _num(_addPrev);
+
 double get _total {
 final c = widget.currDue - _disc;
-return widget.prevDue + (c > 0 ? c : 0.0);
+return widget.prevDue + _extraPrev + (c > 0 ? c : 0.0);
 }
 
 Future<void> _pickDate() async {
@@ -32019,12 +35610,15 @@ if (dsc > widget.currDue) {
 setState(() => _error = 'The discount cannot be more than the current due.');
 return;
 }
-if (amt <= 0 && dsc <= 0) {
-setState(() => _error = 'Enter a discount or the amount received.');
+if (amt <= 0 && dsc <= 0 && _extraPrev <= 0) {
+setState(() =>
+_error = 'Enter a previous balance, a discount or the amount received.');
 return;
 }
 Navigator.pop(
-context, _SettleInput(dsc, amt, _method, _date, _note.text.trim()));
+context,
+_SettleInput(dsc, amt, _method, _date, _note.text.trim(),
+addPrev: _extraPrev));
 }
 
 Widget _kv(String k, String v, {Color? color, bool bold = false}) => Padding(
@@ -32147,14 +35741,14 @@ FilledButton(onPressed: _submit, child: const Text('Save')),
 /// Monthly school fees: choose a section and a month, see who has paid, and
 /// record payments. Fees per form and the payment methods are set in
 /// Settings > Finance. Payments are saved in the `payments` collection.
-class FinanceScreen extends StatefulWidget {
-const FinanceScreen({super.key});
+class _IncomeScreen extends StatefulWidget {
+const _IncomeScreen();
 
 @override
-State<FinanceScreen> createState() => _FinanceScreenState();
+State<_IncomeScreen> createState() => _FinanceScreenState();
 }
 
-class _FinanceScreenState extends State<FinanceScreen> {
+class _FinanceScreenState extends State<_IncomeScreen> {
 final _service = SchoolService();
 late final Stream<List<SectionInfo>> _secStream = _service.watchSections();
 final _col = FirebaseFirestore.instance.yearCol('payments');
@@ -32207,6 +35801,7 @@ if (d != null) _setMonth(d);
 Future<void> _settle(
 StudentInfo s, {
 required List<({String month, double due})> prev,
+double addPrev = 0.0,
 required double discount,
 required double received,
 required String method,
@@ -32233,6 +35828,22 @@ batch.set(_col.doc(), {
 });
 }
 
+if (addPrev > 0) {
+// the balance the student owed before - kept as its own record
+batch.set(_col.doc(), {
+'studentId': s.id,
+'sectionId': s.sectionId,
+'month': _kOpening,
+'amount': 0.0,
+'discount': 0.0,
+'charge': addPrev,
+'method': method,
+'date': dateStr,
+'note': note.isEmpty ? 'Previous balance' : note,
+'createdBy': uid,
+'createdAt': FieldValue.serverTimestamp(),
+});
+}
 var rest = received;
 for (final p in prev) {
 final a = rest < p.due ? rest : p.due;
@@ -32250,6 +35861,145 @@ messenger.showSnackBar(const SnackBar(content: Text('Payment saved')));
 messenger.showSnackBar(SnackBar(
 content: Text(
 'Could not save the payment: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+/// Makes a student free (no monthly fee) or charges him / her again.
+Future<void> _setFree(StudentInfo s, bool free) async {
+final ok = await showDialog<bool>(
+context: context,
+builder: (c) => AlertDialog(
+title: Text(free ? 'Make student free?' : 'Charge the fee again?'),
+content: Text(free
+? '${s.name} will pay no monthly fee. He / she will not be counted '
+'in Expected or Outstanding.'
+    : '${s.name} will pay the monthly fee of the class again.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(c, true),
+child: Text(free ? 'Make free' : 'Charge again')),
+],
+),
+);
+if (ok != true || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance
+    .yearCol('students')
+    .doc(s.id)
+    .update({'feeFree': free}).timeout(const Duration(seconds: 30),
+onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(SnackBar(
+content: Text(free ? '${s.name} is now free' : 'Fee restored')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+/// Gives a student a standing monthly discount (an amount or a percentage of
+/// the class fee). It lowers the fee in Income, the report and the student's
+/// own fee page.
+Future<void> _setDiscount(StudentInfo s) async {
+final ctl = TextEditingController(
+text: s.feeDiscount > 0 ? _commaNum(s.feeDiscount) : '');
+var percent = s.feeDiscountPercent;
+String? err;
+final r = await showDialog<({double v, bool pct})>(
+context: context,
+builder: (c) => StatefulBuilder(
+builder: (c, setD) => AlertDialog(
+title: const Text('Discounted student'),
+content: SizedBox(
+width: 320,
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+Text('${s.name} pays less than the fee of the class every month.',
+style: const TextStyle(fontSize: 13, color: Colors.black54)),
+const SizedBox(height: 12),
+Row(children: [
+ChoiceChip(
+label: const Text('Amount (USD)'),
+selected: !percent,
+onSelected: (_) => setD(() => percent = false),
+),
+const SizedBox(width: 8),
+ChoiceChip(
+label: const Text('Percent (%)'),
+selected: percent,
+onSelected: (_) => setD(() => percent = true),
+),
+]),
+const SizedBox(height: 12),
+TextField(
+controller: ctl,
+autofocus: true,
+keyboardType: const TextInputType.numberWithOptions(decimal: true),
+inputFormatters: const [_MoneyFormatter()],
+decoration: InputDecoration(
+labelText: percent ? 'Discount per month (%)' : 'Discount per month',
+errorText: err,
+border: const OutlineInputBorder(),
+isDense: true,
+),
+),
+]),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+FilledButton(
+onPressed: () {
+final v = _parseMoney(ctl.text) ?? 0.0;
+if (v <= 0) {
+setD(() => err = 'Enter the discount');
+return;
+}
+if (percent && v > 100) {
+setD(() => err = 'The percentage cannot be more than 100');
+return;
+}
+Navigator.pop(c, (v: v, pct: percent));
+},
+child: const Text('Save')),
+],
+),
+),
+);
+ctl.dispose();
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance.yearCol('students').doc(s.id).update({
+'feeDiscount': r.v,
+'feeDiscountPercent': r.pct,
+}).timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(SnackBar(content: Text('${s.name} is now discounted')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Future<void> _clearDiscount(StudentInfo s) async {
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance.yearCol('students').doc(s.id).update({
+'feeDiscount': FieldValue.delete(),
+'feeDiscountPercent': FieldValue.delete(),
+}).timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(const SnackBar(content: Text('Discount removed')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
 }
 }
 
@@ -32329,12 +36079,34 @@ settled[p.month] = (settled[p.month] ?? 0) + p.amount + p.discount;
 // previous dues: every month from the first month this student has a
 // record up to the month before the selected one
 final prev = <({String month, double due})>[];
+// balance added by hand ("Add previous balance") minus what was paid on it
+final openCharge = all
+    .where((p) => p.month == _kOpening)
+    .fold<double>(0, (a, p) => a + p.charge);
+final openDue = openCharge - (settled[_kOpening] ?? 0);
+if (openDue > 0) prev.add((month: _kOpening, due: openDue));
 if (fee > 0) {
-final earlier = [for (final p in all) if (p.month.compareTo(cur) < 0) p.month]
-..sort();
+// The previous balance is automatic: every month from the month the
+// student was added (or the first payment, if earlier) up to the month
+// before this one is charged the fee, minus what was paid / forgiven.
+final earlier = [
+for (final p in all)
+if (p.month.length == 7 && p.month.compareTo(cur) < 0) p.month
+]..sort();
+var startIdx = 0;
 if (earlier.isNotEmpty) {
-var y = int.tryParse(earlier.first.substring(0, 4)) ?? 0;
-var m = int.tryParse(earlier.first.substring(5, 7)) ?? 0;
+final ey = int.tryParse(earlier.first.substring(0, 4)) ?? 0;
+final em = int.tryParse(earlier.first.substring(5, 7)) ?? 0;
+if (ey > 0 && em > 0) startIdx = ey * 12 + em;
+}
+final added = s.createdAt;
+if (added != null) {
+final ci = added.year * 12 + added.month;
+if (startIdx == 0 || ci < startIdx) startIdx = ci;
+}
+if (startIdx > 0 && curIndex - startIdx <= 120) {
+var y = (startIdx - 1) ~/ 12;
+var m = startIdx - y * 12;
 while (y > 0 && m > 0 && y * 12 + m < curIndex) {
 final k = '$y-${m.toString().padLeft(2, '0')}';
 final due = fee - (settled[k] ?? 0);
@@ -32451,8 +36223,18 @@ methods: methods,
 );
 if (r == null) return;
 if (ctx.mounted) Navigator.pop(ctx);
+final prev2 = [...prev];
+if (r.addPrev > 0) {
+final i = prev2.indexWhere((p) => p.month == _kOpening);
+if (i >= 0) {
+prev2[i] = (month: _kOpening, due: prev2[i].due + r.addPrev);
+} else {
+prev2.insert(0, (month: _kOpening, due: r.addPrev));
+}
+}
 await _settle(s,
-prev: prev,
+prev: prev2,
+addPrev: r.addPrev,
 discount: r.discount,
 received: r.amount,
 method: r.method,
@@ -32575,7 +36357,8 @@ color: kGreen,
 const SizedBox(height: 6),
 Text(
 '${(pct * 100).round()}% collected · ${count[2]} paid · '
-'${count[1]} partial · ${count[0]} unpaid',
+'${count[1]} partial · ${count[0]} unpaid'
+'${count[3] > 0 ? ' · ${count[3]} free' : ''}',
 style: const TextStyle(fontSize: 12, color: Colors.black54)),
 ]),
 ),
@@ -32585,17 +36368,22 @@ style: const TextStyle(fontSize: 12, color: Colors.black54)),
 Widget _studentCard(
 int i, StudentInfo s, double paid, double fee, int status,
 {String? cls}) {
-final c = status == 2
+final free = status == 3;
+final c = free
+? Colors.blue.shade700
+    : status == 2
 ? kGreen
     : status == 1
 ? Colors.orange.shade700
     : kRed;
-final label = status == 2
+final label = free
+? 'Free'
+    : status == 2
 ? 'Paid'
     : status == 1
 ? 'Partial'
     : 'Unpaid';
-final bal = fee - paid;
+final bal = free ? 0.0 : fee - paid;
 return Card(
 margin: const EdgeInsets.symmetric(vertical: 3),
 child: ListTile(
@@ -32611,9 +36399,14 @@ maxLines: 2,
 overflow: TextOverflow.ellipsis,
 style:
 const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
-subtitle: Text(
-'${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'),
-trailing: Column(
+subtitle: Text(free
+? '${cls == null ? '' : '$cls · '}No monthly fee'
+    : '${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'
+'${s.feeDiscount > 0 ? ' · Discounted ${s.feeDiscountPercent ? '${_commaNum(s.feeDiscount)}%' : _money(s.feeDiscount)}' : ''}'),
+trailing: Row(
+mainAxisSize: MainAxisSize.min,
+children: [
+Column(
 mainAxisAlignment: MainAxisAlignment.center,
 crossAxisAlignment: CrossAxisAlignment.end,
 children: [
@@ -32623,6 +36416,62 @@ color: c, fontWeight: FontWeight.w700, fontSize: 13)),
 if (bal > 0)
 Text('Due ${_money(bal)}',
 style: const TextStyle(fontSize: 11, color: Colors.black54)),
+],
+),
+PopupMenuButton<String>(
+tooltip: 'Fee options',
+icon: const Icon(Icons.more_vert, size: 20),
+padding: EdgeInsets.zero,
+onSelected: (v) {
+if (v == 'free') {
+_setFree(s, true);
+} else if (v == 'charge') {
+_setFree(s, false);
+} else if (v == 'discount') {
+_setDiscount(s);
+} else if (v == 'nodiscount') {
+_clearDiscount(s);
+}
+},
+itemBuilder: (_) => [
+if (free)
+const PopupMenuItem<String>(
+value: 'charge',
+child: Row(children: [
+Icon(Icons.undo, size: 18),
+SizedBox(width: 8),
+Text('Charge fee again'),
+]),
+)
+else ...[
+const PopupMenuItem<String>(
+value: 'free',
+child: Row(children: [
+Icon(Icons.volunteer_activism_outlined, size: 18),
+SizedBox(width: 8),
+Text('Make free'),
+]),
+),
+PopupMenuItem<String>(
+value: 'discount',
+child: Row(children: [
+const Icon(Icons.percent, size: 18),
+const SizedBox(width: 8),
+Text(s.feeDiscount > 0 ? 'Edit discount' : 'Make discounted'),
+]),
+),
+if (s.feeDiscount > 0)
+const PopupMenuItem<String>(
+value: 'nodiscount',
+child: Row(children: [
+Icon(Icons.money_off, size: 18),
+SizedBox(width: 8),
+Text('Remove discount'),
+]),
+),
+],
+],
+),
 ],
 ),
 ),
@@ -32635,26 +36484,26 @@ final secOf = {for (final x in secs) x.id: x};
 // every student pays the fee of the form of his / her own class
 double feeOf(StudentInfo s) =>
 appSettings.value.monthlyFees[secOf[s.sectionId]?.form ?? ''] ?? 0.0;
-int statusOf(double paid, double fee) =>
-paid <= 0 ? 0 : (paid >= fee ? 2 : 1);
+int statusOf(double paid, double fee, {bool free = false}) =>
+free ? 3 : (paid <= 0 ? 0 : (paid >= fee ? 2 : 1));
 final rows = [
 for (var i = 0; i < students.length; i++)
 (
 i: i,
 s: students[i],
-fee: feeOf(students[i]),
+fee: students[i].netFee(feeOf(students[i])),
 paid: _paysOf(students[i], pays)
     .fold<double>(0, (a, p) => a + p.amount + p.discount),
 cash: _paysOf(students[i], pays).fold<double>(0, (a, p) => a + p.amount),
 ),
 ];
 var expected = 0.0, collected = 0.0, outstanding = 0.0;
-final count = [0, 0, 0];
+final count = [0, 0, 0, 0];
 for (final r in rows) {
 expected += r.fee;
 collected += r.cash;
 outstanding += (r.fee - r.paid) > 0 ? (r.fee - r.paid) : 0.0;
-count[statusOf(r.paid, r.fee)]++;
+count[statusOf(r.paid, r.fee, free: r.s.feeFree)]++;
 }
 final noFee = [
 for (final f in {for (final x in secs) x.form})
@@ -32662,7 +36511,8 @@ if ((appSettings.value.monthlyFees[f] ?? 0.0) <= 0) f
 ];
 final shown = [
 for (final r in rows)
-if ((_filter == -1 || statusOf(r.paid, r.fee) == _filter) &&
+if ((_filter == -1 ||
+statusOf(r.paid, r.fee, free: r.s.feeFree) == _filter) &&
 (_search.isEmpty || r.s.name.toLowerCase().contains(_search)))
 r
 ];
@@ -32693,6 +36543,7 @@ chip('All', -1, students.length),
 chip('Unpaid', 0, count[0]),
 chip('Partial', 1, count[1]),
 chip('Paid', 2, count[2]),
+if (count[3] > 0 || _filter == 3) chip('Free', 3, count[3]),
 ]),
 const SizedBox(height: 6),
 if (shown.isEmpty)
@@ -32702,7 +36553,8 @@ child: Center(child: Text('No students in this filter.')),
 )
 else
 for (final r in shown)
-_studentCard(r.i, r.s, r.paid, r.fee, statusOf(r.paid, r.fee),
+_studentCard(r.i, r.s, r.paid, r.fee,
+statusOf(r.paid, r.fee, free: r.s.feeFree),
 cls: all ? secOf[r.s.sectionId]?.label : null),
 ],
 );
@@ -32712,12 +36564,7 @@ cls: all ? secOf[r.s.sectionId]?.label : null),
 /// class by class, each with the fee of his / her own form.
 Widget _allBody(List<SectionInfo> whole) {
 if (whole.isEmpty) {
-return const Center(
-child: Padding(
-padding: EdgeInsets.all(24),
-child: Text('There are no classes yet.', textAlign: TextAlign.center),
-),
-);
+return _emptyYearView(context);
 }
 final order = {for (var i = 0; i < whole.length; i++) whole[i].id: i};
 return StreamBuilder<List<StudentInfo>>(
@@ -32820,7 +36667,7 @@ return _list([sec], students, ps.data!);
 @override
 Widget build(BuildContext context) => Scaffold(
 appBar: AppBar(
-title: const Text('Finance'),
+title: const Text('Income'),
 actions: [
 _BarAction(
 label: 'Report',
@@ -32865,6 +36712,905 @@ Expanded(child: _body(secs)),
 ]),
 );
 },
+),
+),
+),
+);
+}
+
+
+// ======================= FINANCE: INCOME + EXPENSES =======================
+
+/// The Finance tab: two pages, Income (monthly school fees) and Expenses.
+class FinanceScreen extends StatefulWidget {
+const FinanceScreen({super.key});
+
+@override
+State<FinanceScreen> createState() => _FinanceHomeState();
+}
+
+class _FinanceHomeState extends State<FinanceScreen> {
+int _page = 0;
+
+@override
+Widget build(BuildContext context) => Scaffold(
+body: IndexedStack(
+index: _page,
+children: const [_IncomeScreen(), ExpensesScreen(), SalariesScreen()],
+),
+bottomNavigationBar: NavigationBar(
+selectedIndex: _page,
+onDestinationSelected: (v) => setState(() => _page = v),
+destinations: const [
+NavigationDestination(
+icon: Icon(Icons.trending_up), label: 'Income'),
+NavigationDestination(
+icon: Icon(Icons.trending_down), label: 'Expenses'),
+NavigationDestination(
+icon: Icon(Icons.badge_outlined), label: 'Salaries'),
+],
+),
+);
+}
+
+/// Money given to a teacher / staff member: linked to the person and to the
+/// month of salary it belongs to.
+const _kAdvance = 'Salary advance';
+const _kSalaryPay = 'Salary payment';
+bool _isStaffCat(String c) => c == _kAdvance || c == _kSalaryPay;
+
+String _monthName(String ym) {
+final d = DateTime.tryParse('$ym-01');
+return d == null ? ym : DateFormat('MMM yyyy').format(d);
+}
+
+const _expenseCategories = [
+_kAdvance,
+_kSalaryPay,
+'Utilities',
+'Supplies',
+'Maintenance',
+'Transport',
+'Other',
+];
+
+/// One expense (Firestore: expenses/{id}). `date` is the day it was paid.
+class _Exp {
+final String id, title, category, method, note, date;
+final double amount;
+// salary advance / salary payment: who got it, and for which month's salary
+final String staffId, staffName, forMonth;
+const _Exp(this.id, this.title, this.category, this.method, this.note,
+this.date, this.amount,
+{this.staffId = '', this.staffName = '', this.forMonth = ''});
+
+factory _Exp.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
+final m = d.data() ?? {};
+final a = m['amount'];
+return _Exp(
+d.id,
+'${m['title'] ?? ''}',
+'${m['category'] ?? 'Other'}',
+'${m['method'] ?? ''}',
+'${m['note'] ?? ''}',
+'${m['date'] ?? ''}',
+a is num ? a.toDouble() : 0.0,
+staffId: '${m['staffId'] ?? ''}',
+staffName: '${m['staffName'] ?? ''}',
+forMonth: '${m['forMonth'] ?? ''}',
+);
+}
+}
+
+/// Saves (id == null: new) one expense document.
+Future<void> _writeExpense(
+CollectionReference<Map<String, dynamic>> col, Map<String, dynamic> r,
+[String? id]) {
+final uid = FirebaseAuth.instance.currentUser?.uid;
+final data = {
+...r,
+'updatedBy': uid,
+'updatedAt': FieldValue.serverTimestamp(),
+};
+final Future<void> save = id == null
+? col.doc().set({
+...data,
+'createdBy': uid,
+'createdAt': FieldValue.serverTimestamp(),
+})
+    : col.doc(id).update(data);
+return save.timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+}
+
+/// Everything the school spends: add, edit and delete expenses per month and
+/// see the balance (fees received minus expenses).
+class ExpensesScreen extends StatefulWidget {
+const ExpensesScreen({super.key});
+
+@override
+State<ExpensesScreen> createState() => _ExpensesScreenState();
+}
+
+class _ExpensesScreenState extends State<ExpensesScreen> {
+final _col = FirebaseFirestore.instance.yearCol('expenses');
+final _payCol = FirebaseFirestore.instance.yearCol('payments');
+DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
+String _category = ''; // '' = every category
+late Stream<List<_Exp>> _expStream = _watchExp();
+late Stream<double> _incomeStream = _watchIncome();
+List<TeacherInfo> _teachers = const [];
+StreamSubscription<List<TeacherInfo>>? _teacherSub;
+
+@override
+void initState() {
+super.initState();
+_teacherSub = TeacherService().watch().listen((l) {
+if (mounted) setState(() => _teachers = l);
+}, onError: (_) {});
+}
+
+@override
+void dispose() {
+_teacherSub?.cancel();
+super.dispose();
+}
+
+static final _day = DateFormat('yyyy-MM-dd');
+String get _from => _day.format(DateTime(_month.year, _month.month, 1));
+String get _to => _day.format(DateTime(_month.year, _month.month + 1, 1));
+String get _monthLabel => DateFormat('MMMM yyyy').format(_month);
+
+Stream<List<_Exp>> _watchExp() => _col
+    .where('date', isGreaterThanOrEqualTo: _from)
+    .where('date', isLessThan: _to)
+    .snapshots()
+    .map((q) {
+final l = [for (final d in q.docs) _Exp.fromDoc(d)];
+l.sort((a, b) => b.date.compareTo(a.date));
+return l;
+}).asBroadcastStream();
+
+/// Fees actually received in this month (by the day the money came in).
+Stream<double> _watchIncome() => _payCol
+    .where('date', isGreaterThanOrEqualTo: _from)
+    .where('date', isLessThan: _to)
+    .snapshots()
+    .map((q) => q.docs.fold<double>(0, (t, d) {
+final a = d.data()['amount'];
+return t + (a is num ? a.toDouble() : 0.0);
+})).asBroadcastStream();
+
+void _setMonth(DateTime m) => setState(() {
+_month = DateTime(m.year, m.month);
+_expStream = _watchExp();
+_incomeStream = _watchIncome();
+});
+
+Future<void> _pickMonth() async {
+final d = await showDatePicker(
+context: context,
+initialDate: _month,
+firstDate: DateTime(2020),
+lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+);
+if (d != null) _setMonth(d);
+}
+
+Future<void> _edit([_Exp? e]) async {
+final r = await showDialog<Map<String, dynamic>>(
+context: context,
+builder: (_) => _ExpenseDialog(existing: e, teachers: _teachers),
+);
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _writeExpense(_col, r, e?.id);
+messenger.showSnackBar(
+SnackBar(content: Text(e == null ? 'Expense saved' : 'Expense updated')));
+} catch (err) {
+messenger.showSnackBar(SnackBar(
+content: Text(
+'Could not save: ${'$err'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Future<void> _delete(_Exp e) async {
+final ok = await showDialog<bool>(
+context: context,
+builder: (c) => AlertDialog(
+title: const Text('Delete expense?'),
+content: Text('${e.title} (${_money(e.amount)}) will be removed.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(c, true),
+child: const Text('Delete')),
+],
+),
+);
+if (ok != true || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _col.doc(e.id).delete();
+} catch (err) {
+messenger.showSnackBar(SnackBar(content: Text('Could not delete: $err')));
+}
+}
+
+Widget _stat(String label, String value, Color color) => Expanded(
+child: Column(children: [
+Text(value,
+style: TextStyle(
+fontSize: 16, fontWeight: FontWeight.w800, color: color)),
+const SizedBox(height: 2),
+Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+]),
+);
+
+@override
+Widget build(BuildContext context) => Scaffold(
+appBar: AppBar(title: const Text('Expenses')),
+floatingActionButton: FloatingActionButton.extended(
+onPressed: () => _edit(),
+icon: const Icon(Icons.add),
+label: const Text('Add expense'),
+),
+body: Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: StreamBuilder<List<_Exp>>(
+stream: _expStream,
+builder: (context, snap) {
+if (snap.hasError) {
+return Padding(
+padding: const EdgeInsets.all(16),
+child: Text('Could not load expenses: ${snap.error}',
+style: const TextStyle(color: kRed)),
+);
+}
+if (!snap.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final all = snap.data!;
+final total = all.fold<double>(0, (t, e) => t + e.amount);
+final byCat = <String, double>{};
+for (final e in all) {
+byCat[e.category] = (byCat[e.category] ?? 0) + e.amount;
+}
+final shown = _category.isEmpty
+? all
+    : [for (final e in all) if (e.category == _category) e];
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 8, 12, 90),
+children: [
+Row(children: [
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month - 1)),
+icon: const Icon(Icons.chevron_left)),
+Expanded(
+child: TextButton.icon(
+onPressed: _pickMonth,
+icon: const Icon(Icons.calendar_month),
+label: Text(_monthLabel,
+style: const TextStyle(
+fontSize: 16, fontWeight: FontWeight.w700)),
+),
+),
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month + 1)),
+icon: const Icon(Icons.chevron_right)),
+]),
+Card(
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 14),
+child: StreamBuilder<double>(
+stream: _incomeStream,
+builder: (context, inc) {
+final income = inc.data ?? 0.0;
+final bal = income - total;
+return Row(children: [
+_stat('Income', _money(income), kGreen),
+_stat('Expenses', _money(total), kRed),
+_stat('Balance', _money(bal),
+bal >= 0 ? kGreen : kRed),
+]);
+},
+),
+),
+),
+if (byCat.isNotEmpty)
+Padding(
+padding: const EdgeInsets.symmetric(vertical: 6),
+child: Wrap(spacing: 6, runSpacing: 6, children: [
+ChoiceChip(
+label: Text('All (${all.length})'),
+selected: _category.isEmpty,
+onSelected: (_) => setState(() => _category = ''),
+),
+for (final c in byCat.entries)
+ChoiceChip(
+label: Text('${c.key} · ${_money(c.value)}'),
+selected: _category == c.key,
+onSelected: (_) => setState(() =>
+_category = _category == c.key ? '' : c.key),
+),
+]),
+),
+if (shown.isEmpty)
+const Padding(
+padding: EdgeInsets.all(32),
+child: Center(
+child: Text('No expenses recorded for this month.',
+style: TextStyle(color: Colors.black54))),
+),
+for (final e in shown)
+Card(
+child: ListTile(
+onTap: () => _edit(e),
+title: Text(e.title,
+style:
+const TextStyle(fontWeight: FontWeight.w700)),
+subtitle: Text([
+e.category,
+if (e.staffName.isNotEmpty) e.staffName,
+if (e.forMonth.isNotEmpty)
+'for ${_monthName(e.forMonth)}',
+e.date,
+if (e.method.isNotEmpty) e.method,
+if (e.note.isNotEmpty) e.note,
+].join(' · ')),
+trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+Text(_money(e.amount),
+style: const TextStyle(
+fontWeight: FontWeight.w800, color: kRed)),
+PopupMenuButton<String>(
+onSelected: (v) =>
+v == 'edit' ? _edit(e) : _delete(e),
+itemBuilder: (_) => const [
+PopupMenuItem(value: 'edit', child: Text('Edit')),
+PopupMenuItem(
+value: 'delete', child: Text('Delete')),
+],
+),
+]),
+),
+),
+],
+);
+},
+),
+),
+),
+);
+}
+
+/// Add / edit one expense. Pops with the data to save, or null.
+class _ExpenseDialog extends StatefulWidget {
+final _Exp? existing;
+final List<TeacherInfo> teachers;
+// used by the Salaries page to open the form already filled
+final String presetCategory, presetStaffId, presetMonth;
+final double? presetAmount;
+const _ExpenseDialog({
+this.existing,
+this.teachers = const [],
+this.presetCategory = '',
+this.presetStaffId = '',
+this.presetMonth = '',
+this.presetAmount,
+});
+
+@override
+State<_ExpenseDialog> createState() => _ExpenseDialogState();
+}
+
+class _ExpenseDialogState extends State<_ExpenseDialog> {
+late final _title = TextEditingController(text: widget.existing?.title ?? '');
+late final _amount = TextEditingController(
+text: widget.existing != null
+? NumberFormat('0.##').format(widget.existing!.amount)
+    : (widget.presetAmount == null
+? ''
+    : NumberFormat('0.##').format(widget.presetAmount)));
+late final _note = TextEditingController(text: widget.existing?.note ?? '');
+late String _cat = _expenseCategories.contains(widget.existing?.category)
+? widget.existing!.category
+    : (widget.existing == null
+? (_expenseCategories.contains(widget.presetCategory)
+? widget.presetCategory
+    : _expenseCategories.first)
+    : (widget.existing!.category.isEmpty
+? 'Other'
+    : widget.existing!.category));
+late String _staffId = widget.existing?.staffId ?? widget.presetStaffId;
+late String _forMonth = widget.existing?.forMonth.isNotEmpty == true
+? widget.existing!.forMonth
+    : widget.presetMonth;
+late String _method = widget.existing?.method ?? '';
+late DateTime _date = DateTime.tryParse(widget.existing?.date ?? '') ??
+DateTime.now();
+String? _error;
+
+@override
+void dispose() {
+_title.dispose();
+_amount.dispose();
+_note.dispose();
+super.dispose();
+}
+
+void _submit() {
+final staff = _isStaffCat(_cat);
+TeacherInfo? person;
+for (final t in widget.teachers) {
+if (t.id == _staffId) person = t;
+}
+final title = _title.text.trim().isEmpty && staff && person != null
+? '$_cat - ${person.name}'
+    : _title.text.trim();
+final amount = double.tryParse(_amount.text.trim().replaceAll(',', ''));
+if (staff && person == null) {
+setState(() => _error = 'Choose the teacher / staff member.');
+return;
+}
+if (title.isEmpty) {
+setState(() => _error = 'Write what the money was spent on.');
+return;
+}
+if (amount == null || amount <= 0) {
+setState(() => _error = 'Enter an amount greater than 0.');
+return;
+}
+Navigator.pop(context, {
+'title': title,
+'category': _cat,
+'amount': amount,
+'method': _method,
+'date': DateFormat('yyyy-MM-dd').format(_date),
+'month': DateFormat('yyyy-MM').format(_date),
+'note': _note.text.trim(),
+// advance / salary: the person, and the month of salary it counts for
+'staffId': staff ? person!.id : '',
+'staffName': staff ? person!.name : '',
+'forMonth': staff
+? (_forMonth.isEmpty
+? DateFormat('yyyy-MM').format(_date)
+    : _forMonth)
+    : '',
+});
+}
+
+@override
+Widget build(BuildContext context) {
+final methods = appSettings.value.paymentMethods.isEmpty
+? const ['Cash']
+    : appSettings.value.paymentMethods;
+final methodItems = {...methods, if (_method.isNotEmpty) _method}.toList();
+return AlertDialog(
+title: Text(widget.existing == null ? 'Add expense' : 'Edit expense'),
+content: SizedBox(
+width: 420,
+child: SingleChildScrollView(
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+TextField(
+controller: _title,
+textCapitalization: TextCapitalization.sentences,
+decoration: InputDecoration(
+labelText: _isStaffCat(_cat)
+? 'Description (optional)'
+    : 'Description',
+border: const OutlineInputBorder(),
+isDense: true),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _amount,
+keyboardType:
+const TextInputType.numberWithOptions(decimal: true),
+decoration: InputDecoration(
+labelText: 'Amount',
+prefixText: appSettings.value.currency.trim().isEmpty
+? null
+    : '${appSettings.value.currency.trim()} ',
+border: const OutlineInputBorder(),
+isDense: true),
+),
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+value: _cat,
+decoration: const InputDecoration(
+labelText: 'Category',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final c in _expenseCategories)
+DropdownMenuItem(value: c, child: Text(c)),
+if (!_expenseCategories.contains(_cat))
+DropdownMenuItem(value: _cat, child: Text(_cat)),
+],
+onChanged: (v) => setState(() => _cat = v ?? _cat),
+),
+if (_isStaffCat(_cat)) ...[
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+isExpanded: true,
+value: widget.teachers.any((t) => t.id == _staffId)
+? _staffId
+    : null,
+decoration: const InputDecoration(
+labelText: 'Teacher / staff',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final t in widget.teachers)
+DropdownMenuItem(
+value: t.id,
+child: Text('${t.name} · ${t.role}',
+overflow: TextOverflow.ellipsis)),
+],
+onChanged: (v) => setState(() => _staffId = v ?? ''),
+),
+const SizedBox(height: 10),
+Builder(builder: (_) {
+final base = DateFormat('yyyy-MM').format(_date);
+final cur = _forMonth.isEmpty ? base : _forMonth;
+final opts = <String>{
+for (var i = -3; i <= 3; i++)
+DateFormat('yyyy-MM')
+    .format(DateTime(_date.year, _date.month + i)),
+cur,
+}.toList()
+..sort();
+return DropdownButtonFormField<String>(
+value: cur,
+decoration: InputDecoration(
+labelText: _cat == _kAdvance
+? 'Deduct from the salary of'
+    : 'Salary of the month',
+border: const OutlineInputBorder(),
+isDense: true),
+items: [
+for (final m in opts)
+DropdownMenuItem(value: m, child: Text(_monthName(m))),
+],
+onChanged: (v) => setState(() => _forMonth = v ?? cur),
+);
+}),
+],
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+value: _method.isEmpty ? null : _method,
+decoration: const InputDecoration(
+labelText: 'Paid by (optional)',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final m in methodItems)
+DropdownMenuItem(value: m, child: Text(m)),
+],
+onChanged: (v) => setState(() => _method = v ?? ''),
+),
+const SizedBox(height: 10),
+OutlinedButton.icon(
+onPressed: () async {
+final d = await showDatePicker(
+context: context,
+initialDate: _date,
+firstDate: DateTime(2020),
+lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+);
+if (d != null) setState(() => _date = d);
+},
+icon: const Icon(Icons.event),
+label: Text(DateFormat('d MMM yyyy').format(_date)),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _note,
+maxLength: 120,
+decoration: const InputDecoration(
+labelText: 'Note (optional)',
+border: OutlineInputBorder(),
+isDense: true),
+),
+if (_error != null)
+Text(_error!, style: const TextStyle(color: kRed)),
+]),
+),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(context),
+child: const Text('Cancel')),
+FilledButton(onPressed: _submit, child: const Text('Save')),
+],
+);
+}
+}
+
+
+/// Monthly salary of every teacher / staff member, with the advances given
+/// to them taken off, and a button to pay what is left.
+class SalariesScreen extends StatefulWidget {
+const SalariesScreen({super.key});
+
+@override
+State<SalariesScreen> createState() => _SalariesScreenState();
+}
+
+class _SalariesScreenState extends State<SalariesScreen> {
+final _expCol = FirebaseFirestore.instance.yearCol('expenses');
+final _salaryDoc = FirebaseFirestore.instance.settingsDoc('salaries');
+late final Stream<List<TeacherInfo>> _people = TeacherService().watch();
+late final Stream<Map<String, double>> _amounts =
+_salaryDoc.snapshots().map((d) {
+final raw = d.data()?['amounts'];
+return <String, double>{
+if (raw is Map)
+for (final e in raw.entries)
+'${e.key}': e.value is num ? (e.value as num).toDouble() : 0.0,
+};
+}).asBroadcastStream();
+DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
+late Stream<List<_Exp>> _exps = _watch();
+
+String get _key => DateFormat('yyyy-MM').format(_month);
+
+Stream<List<_Exp>> _watch() => _expCol
+    .where('forMonth', isEqualTo: _key)
+    .snapshots()
+    .map((q) => [for (final d in q.docs) _Exp.fromDoc(d)])
+    .asBroadcastStream();
+
+void _setMonth(DateTime m) => setState(() {
+_month = DateTime(m.year, m.month);
+_exps = _watch();
+});
+
+Future<void> _setSalary(TeacherInfo t, double current) async {
+final c = TextEditingController(
+text: current > 0 ? NumberFormat('0.##').format(current) : '');
+final v = await showDialog<double>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: Text('Monthly salary of ${t.name}'),
+content: TextField(
+controller: c,
+autofocus: true,
+keyboardType: const TextInputType.numberWithOptions(decimal: true),
+decoration: const InputDecoration(
+labelText: 'Salary per month',
+border: OutlineInputBorder(),
+isDense: true),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(
+ctx, double.tryParse(c.text.trim().replaceAll(',', '')) ?? -1),
+child: const Text('Save'),
+),
+],
+),
+);
+c.dispose();
+if (v == null || v < 0 || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _salaryDoc.set({
+'amounts': {t.id: v}
+}, SetOptions(merge: true));
+} catch (e) {
+messenger.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+}
+}
+
+Future<void> _give(TeacherInfo t, List<TeacherInfo> all, String category,
+double? amount) async {
+final r = await showDialog<Map<String, dynamic>>(
+context: context,
+builder: (_) => _ExpenseDialog(
+teachers: all,
+presetCategory: category,
+presetStaffId: t.id,
+presetMonth: _key,
+presetAmount: amount,
+),
+);
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _writeExpense(_expCol, r);
+messenger.showSnackBar(const SnackBar(content: Text('Saved')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content:
+Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Widget _stat(String label, String value, Color color) => Expanded(
+child: Column(children: [
+Text(value,
+style: TextStyle(
+fontSize: 15, fontWeight: FontWeight.w800, color: color)),
+const SizedBox(height: 2),
+Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+]),
+);
+
+@override
+Widget build(BuildContext context) => Scaffold(
+appBar: AppBar(title: const Text('Salaries')),
+body: Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: StreamBuilder<List<TeacherInfo>>(
+stream: _people,
+builder: (context, ps) => StreamBuilder<Map<String, double>>(
+stream: _amounts,
+builder: (context, as) => StreamBuilder<List<_Exp>>(
+stream: _exps,
+builder: (context, es) {
+final err = ps.error ?? as.error ?? es.error;
+if (err != null) {
+return Padding(
+padding: const EdgeInsets.all(16),
+child: Text('Could not load salaries: $err',
+style: const TextStyle(color: kRed)),
+);
+}
+if (!ps.hasData || !as.hasData || !es.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final people = ps.data!;
+final amounts = as.data!;
+final advance = <String, double>{};
+final paid = <String, double>{};
+for (final e in es.data!) {
+if (e.category == _kAdvance) {
+advance[e.staffId] = (advance[e.staffId] ?? 0) + e.amount;
+} else if (e.category == _kSalaryPay) {
+paid[e.staffId] = (paid[e.staffId] ?? 0) + e.amount;
+}
+}
+double sum(Iterable<double> l) =>
+l.fold<double>(0, (a, b) => a + b);
+final tSalary = sum([
+for (final t in people) amounts[t.id] ?? 0.0
+]);
+final tAdv = sum([
+for (final t in people) advance[t.id] ?? 0.0
+]);
+final tPaid = sum([
+for (final t in people) paid[t.id] ?? 0.0
+]);
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+children: [
+Row(children: [
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month - 1)),
+icon: const Icon(Icons.chevron_left)),
+Expanded(
+child: Center(
+child: Text(
+DateFormat('MMMM yyyy').format(_month),
+style: const TextStyle(
+fontSize: 16, fontWeight: FontWeight.w700)),
+),
+),
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month + 1)),
+icon: const Icon(Icons.chevron_right)),
+]),
+Card(
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 14),
+child: Row(children: [
+_stat('Salaries', _money(tSalary), Colors.black87),
+_stat('Advances', _money(tAdv), kRed),
+_stat('Paid', _money(tPaid), kGreen),
+_stat('Remaining',
+_money(tSalary - tAdv - tPaid), kRed),
+]),
+),
+),
+if (people.isEmpty)
+const Padding(
+padding: EdgeInsets.all(32),
+child: Center(
+child: Text(
+'No teachers or staff yet. Add them in Teachers.',
+style: TextStyle(color: Colors.black54))),
+),
+for (final t in people)
+Builder(builder: (_) {
+final sal = amounts[t.id] ?? 0.0;
+final adv = advance[t.id] ?? 0.0;
+final pd = paid[t.id] ?? 0.0;
+final due = sal - adv - pd;
+final String status;
+final Color color;
+if (sal <= 0) {
+status = 'Set salary';
+color = Colors.black54;
+} else if (due > 0.004) {
+status = 'Due ${_money(due)}';
+color = kRed;
+} else if (due < -0.004) {
+status = 'Over by ${_money(-due)}';
+color = kRed;
+} else {
+status = 'Paid';
+color = kGreen;
+}
+return Card(
+child: ListTile(
+onTap: () => _setSalary(t, sal),
+title: Text(t.name,
+style: const TextStyle(
+fontWeight: FontWeight.w700)),
+subtitle: Text([
+t.role,
+'Salary ${_money(sal)}',
+if (adv > 0) 'Advances -${_money(adv)}',
+if (pd > 0) 'Paid ${_money(pd)}',
+].join(' · ')),
+trailing:
+Row(mainAxisSize: MainAxisSize.min, children: [
+Text(status,
+style: TextStyle(
+fontWeight: FontWeight.w800,
+color: color)),
+PopupMenuButton<String>(
+onSelected: (v) {
+if (v == 'salary') {
+_setSalary(t, sal);
+} else if (v == 'advance') {
+_give(t, people, _kAdvance, null);
+} else if (due > 0) {
+_give(t, people, _kSalaryPay, due);
+} else {
+ScaffoldMessenger.of(context)
+    .showSnackBar(const SnackBar(
+content: Text(
+'Nothing left to pay this month.')));
+}
+},
+itemBuilder: (_) => const [
+PopupMenuItem(
+value: 'salary',
+child: Text('Set monthly salary')),
+PopupMenuItem(
+value: 'advance',
+child: Text('Give advance')),
+PopupMenuItem(
+value: 'pay',
+child: Text('Pay remaining salary')),
+],
+),
+]),
+),
+);
+}),
+],
+);
+},
+),
+),
 ),
 ),
 ),
@@ -32964,21 +37710,27 @@ if (_classId != _allClasses && sec.id != _classId) continue;
 final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
 final mine = [for (final s in students) if (s.sectionId == sec.id) s]
 ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-var paidN = 0, partialN = 0, unpaidN = 0;
-var coll = 0.0, dsc = 0.0, due = 0.0;
+var paidN = 0, partialN = 0, unpaidN = 0, freeN = 0;
+var coll = 0.0, dsc = 0.0, due = 0.0, expd = 0.0;
 for (final s in mine) {
+if (s.feeFree) {
+freeN++; // free students are not charged
+continue;
+}
+final sfee = s.netFee(fee); // after the student's standing discount
+expd += sfee;
 final t = twins[s.id];
 final other = t != null && t != s.id ? t : null;
 final c = (cash[s.id] ?? 0) + (other == null ? 0 : (cash[other] ?? 0));
 final dd = (disc[s.id] ?? 0) + (other == null ? 0 : (disc[other] ?? 0));
 final settled = c + dd;
-final owed = fee - settled > 0 ? fee - settled : 0.0;
+final owed = sfee - settled > 0 ? sfee - settled : 0.0;
 coll += c;
 dsc += dd;
 due += owed;
 if (settled <= 0) {
 unpaidN++;
-} else if (settled >= fee) {
+} else if (settled >= sfee) {
 paidN++;
 } else {
 partialN++;
@@ -32986,7 +37738,7 @@ partialN++;
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
-fee * mine.length, coll, dsc, due));
+expd, coll, dsc, due));
 }
 return _FinData(secs, rows, owe);
 }
@@ -36364,8 +41116,13 @@ final bool cheated;
 /// Subjects of this exam that count as cheated (the student cheated in
 /// some subjects only). Their marks are left out of the total and average.
 final Set<String> cheatedSubs;
+
+/// subject -> uid of the person who entered that mark.
+final Map<String, String> enteredBy;
 const ResultMarks(this.marks,
-{this.cheated = false, this.cheatedSubs = const <String>{}});
+{this.cheated = false,
+this.cheatedSubs = const <String>{},
+this.enteredBy = const <String, String>{}});
 double get total => marks.values.fold(0.0, (a, b) => a + b);
 double? get average => marks.isEmpty ? null : total / marks.length;
 }
@@ -36481,6 +41238,85 @@ return _twinCache; // no access: work without twins
 }
 }
 
+// ---- who entered the marks ----------------------------------------------
+static Map<String, String> _userNames = {};
+static DateTime? _userNamesAt;
+
+/// uid -> name of the users (cached for a few minutes). Only the people who
+/// may read the users list (administrators) get names.
+static Future<Map<String, String>> userNames() async {
+final at = _userNamesAt;
+if (at != null && DateTime.now().difference(at) < const Duration(minutes: 5)) {
+return _userNames;
+}
+_userNamesAt = DateTime.now();
+try {
+final q = await FirebaseFirestore.instance.collection('users').get();
+_userNames = {
+for (final d in q.docs)
+d.id: '${d.data()['name'] ?? ''}'.trim().isNotEmpty
+? '${d.data()['name']}'.trim()
+    : '${d.data()['email'] ?? ''}'.trim(),
+};
+} catch (_) {}
+return _userNames;
+}
+
+/// The fields to write for a save of [marks] over the stored document
+/// [old]: only the subjects that were really changed are credited to the
+/// signed-in person; the others keep the person who entered them.
+({Map<String, dynamic> data, List<Object> fields}) _authored(
+Map<String, dynamic> base, Map<String, double> marks, Map<String, dynamic>? old) {
+final oldMarks = _marksOf(old?['marks']);
+final oldBy = <String, String>{
+if (old?['enteredBy'] is Map)
+for (final e in (old!['enteredBy'] as Map).entries) '${e.key}': '${e.value}',
+};
+final legacy = old != null && old['enteredBy'] is! Map ? '${old['updatedBy'] ?? ''}' : '';
+final by = <String, dynamic>{};
+final fields = <Object>[...base.keys];
+for (final e in marks.entries) {
+final changed = oldMarks[e.key] != e.value;
+final who = changed
+? (_uid ?? '')
+    : (oldBy[e.key] ?? (legacy.isNotEmpty ? legacy : (_uid ?? '')));
+if (who.isEmpty) continue;
+if (changed || oldBy[e.key] != who) {
+by[e.key] = who;
+fields.add(FieldPath(['enteredBy', e.key]));
+}
+}
+for (final k in oldBy.keys) {
+if (!marks.containsKey(k)) {
+by[k] = FieldValue.delete();
+fields.add(FieldPath(['enteredBy', k]));
+}
+}
+return (
+data: {...base, if (by.isNotEmpty) 'enteredBy': by},
+fields: fields,
+);
+}
+
+/// subject -> uid for the given documents (the newest entry wins).
+static Map<String, String> _authors(List<Map<String, dynamic>> docs) {
+final l = [...docs]..sort((a, b) => _ts(a).compareTo(_ts(b)));
+final out = <String, String>{};
+for (final d in l) {
+final by = d['enteredBy'];
+final last = '${d['updatedBy'] ?? ''}';
+final marks = _marksOf(d['marks']);
+for (final k in marks.keys) {
+if (by is Map && by['$k'] != null) {
+out[k] = '${by[k]}';
+} else if (last.isNotEmpty) {
+out[k] = last;
+}
+}
+}
+return out;
+}
+
 static int _ts(Map<String, dynamic> d) {
 final t = d['updatedAt'];
 return t is Timestamp ? t.millisecondsSinceEpoch : 0;
@@ -36524,7 +41360,12 @@ final docs = [
 if (raw[id] != null) raw[id]!,
 if (t != null && raw[t] != null) raw[t]!,
 ];
-out[id] = ResultMarks(_visibleMarks(_merge(docs)));
+final vis = _visibleMarks(_merge(docs));
+final au = _authors(docs);
+out[id] = ResultMarks(vis, enteredBy: {
+for (final e in au.entries)
+if (vis.containsKey(e.key)) e.key: e.value
+});
 }
 // the cheating list: no marks count, the student shows "Cheated"
 for (final id in CheatService.idsOf(exam)) {
@@ -36727,6 +41568,12 @@ closedFor(SchoolService.formOf(it.$1)))
 for (final it in items) {
 _checkTotal(exam, it.$1.name, it.$2, SchoolService.formOf(it.$1));
 }
+final olds = <String, Map<String, dynamic>>{};
+try {
+for (final d in (await _col.where('exam', isEqualTo: exam).get()).docs) {
+olds[d.id] = d.data();
+}
+} catch (_) {}
 Future<void> write(List<(String, String, Map<String, double>)> rows) async {
 for (var i = 0; i < rows.length; i += 400) {
 final batch = _db.batch();
@@ -36735,14 +41582,15 @@ final ref = _col.doc(_id(r.$1, exam));
 if (r.$3.isEmpty) {
 batch.delete(ref);
 } else {
-batch.set(ref, {
+final a = _authored({
 'studentId': r.$1,
 'sectionId': r.$2,
 'exam': exam,
 'marks': r.$3,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, r.$3, olds[ref.id]);
+batch.set(ref, a.data, SetOptions(mergeFields: a.fields));
 }
 }
 await batch.commit().timeout(const Duration(seconds: 30), onTimeout: () {
@@ -36778,14 +41626,19 @@ final ref = _col.doc(_id(id, exam));
 if (marks.isEmpty) {
 batch.delete(ref);
 } else {
-batch.set(ref, {
+Map<String, dynamic>? old;
+try {
+old = (await ref.get()).data();
+} catch (_) {}
+final a = _authored({
 'studentId': id,
 'sectionId': id == s.id ? s.sectionId : (_stuSection[id] ?? s.sectionId),
 'exam': exam,
 'marks': marks,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, marks, old);
+batch.set(ref, a.data, SetOptions(mergeFields: a.fields));
 }
 }
 await batch.commit().timeout(const Duration(seconds: 30), onTimeout: () {
@@ -36857,17 +41710,22 @@ return _keepClosed(cur, marks, closed);
 Future<void> save(StudentInfo s, String exam, Map<String, double> marks) async {
 marks = await _keepComplete(s.id, exam, SchoolService.formOf(s), marks);
 _checkTotal(exam, s.name, marks, SchoolService.formOf(s));
-Future<void> put(String id, String sectionId) {
+Future<void> put(String id, String sectionId) async {
 final ref = _col.doc(_id(id, exam));
 if (marks.isEmpty) return ref.delete();
-return ref.set({
+Map<String, dynamic>? old;
+try {
+old = (await ref.get()).data();
+} catch (_) {}
+final a = _authored({
 'studentId': id,
 'sectionId': sectionId,
 'exam': exam,
 'marks': marks,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, marks, old);
+return ref.set(a.data, SetOptions(mergeFields: a.fields));
 }
 
 // the same marks go to the twin copy of the student (whole class <->
@@ -36882,6 +41740,57 @@ if (t != null) put(t, _stuSection[t] ?? s.sectionId).catchError((_) {}),
 ]).timeout(const Duration(seconds: 30), onTimeout: () {
 throw Exception('Saving timed out. Check the internet connection.');
 });
+}
+}
+
+/// One line above the list of students: who entered the marks, and for how
+/// many students (administrator only).
+class _EnteredByLine extends StatelessWidget {
+final List<StudentInfo> students;
+final Map<String, ResultMarks> results;
+const _EnteredByLine({required this.students, required this.results});
+
+@override
+Widget build(BuildContext context) {
+final count = <String, int>{};
+for (final st in students) {
+final r = results[st.id];
+if (r == null) continue;
+for (final u in r.enteredBy.values.toSet()) {
+count[u] = (count[u] ?? 0) + 1;
+}
+}
+if (count.isEmpty) return const SizedBox.shrink();
+return FutureBuilder<Map<String, String>>(
+future: ResultService.userNames(),
+builder: (_, un) {
+final parts = <String>[];
+final ids = count.keys.toList()
+..sort((a, b) => count[b]!.compareTo(count[a]!));
+for (final u in ids) {
+final n = (un.data?[u] ?? '').trim();
+if (n.isNotEmpty) parts.add('$n (${count[u]})');
+}
+if (parts.isEmpty) return const SizedBox.shrink();
+return Padding(
+padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+Icon(Icons.edit_note, size: 16, color: Colors.teal.shade700),
+const SizedBox(width: 6),
+Flexible(
+child: Text('Entered by: ${parts.join(' · ')}',
+style: TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w600,
+color: Colors.teal.shade700)),
+),
+]),
+),
+);
+},
+);
 }
 }
 
@@ -37588,7 +42497,7 @@ return;
 final items = <_Reminder>[];
 try {
 final q =
-await FirebaseFirestore.instance.collection('teachers').get();
+await FirebaseFirestore.instance.teachersCol.get();
 for (final d in q.docs) {
 final t = TeacherInfo.fromDoc(d);
 if (!t.isTeaching) continue;
@@ -39276,6 +44185,8 @@ _pinned.clear();
 ]),
 ),
 ),
+if (isSchoolAdmin)
+_EnteredByLine(students: students, results: results),
 Expanded(
 child: students.isEmpty
 ? const Center(child: Text('This group has no students yet.'))
@@ -41096,6 +46007,7 @@ schoolLogo.start(); // so the login screen can show the logo
 // Keep the app settings in sync while somebody is signed in.
 FirebaseAuth.instance.authStateChanges().listen((user) {
 if (user == null) {
+resetBranchSession();
 appSettings.stop();
 stopPresence();
 _activityUid = null;
@@ -41109,7 +46021,7 @@ startPresence();
 }
 }
 });
-runApp(const ExamManagerApp());
+runApp(const MaarifApp());
 } catch (e) {
 // Show startup errors on screen instead of a blank page.
 runApp(MaterialApp(
@@ -41341,13 +46253,20 @@ rethrow;
 }
 final user = cred.user!;
 try {
-final t = await findTeacherByEmail(email);
+final found = await findTeacherByEmailAnywhere(email);
+final t = found?.$1;
+final foundBranch = found?.$2 ?? '';
 if (t == null) {
 // not a registered teacher: no account must be left behind
 try {
 await user.delete();
 } catch (_) {
 await auth.signOut();
+}
+if (teacherLookupError != null) {
+loginNotice.value = 'The teacher list of a school could not be read. '
+'Allow signed-in users to read \"teachers\" and '
+'\"branches/{id}/teachers\" in the Firestore rules.\n$teacherLookupError';
 }
 return false;
 }
@@ -41366,6 +46285,10 @@ if (UserProfile.roles.contains('${m['role']}')) {
 keep['role'] = m['role'];
 }
 if (m['access'] is List) keep['access'] = m['access'];
+final pb = '${m['branch'] ?? ''}'.trim();
+if (pb.isNotEmpty) keep['branch'] = pb;
+if (m['branches'] is List) keep['branches'] = m['branches'];
+if (m['branchAdmin'] == true) keep['branchAdmin'] = true;
 }
 } catch (_) {}
 }
@@ -41373,6 +46296,8 @@ await usersCol.doc(user.uid).set({
 'role': 'teacher',
 'name': t.name,
 'email': email,
+// the school the teacher record was found in
+if (foundBranch.isNotEmpty) 'branch': foundBranch,
 'createdAt': FieldValue.serverTimestamp(),
 ...keep,
 });
@@ -41556,7 +46481,7 @@ await FirebaseFirestore.instance
 } catch (_) {}
 try {
 await FirebaseFirestore.instance
-    .collection('teachers')
+    .teachersCol
     .doc(uid)
     .delete();
 } catch (_) {}
@@ -41610,6 +46535,7 @@ rethrow;
 TextInput.finishAutofillContext();
 }
 } on FirebaseAuthException catch (e) {
+if (!mounted) return;
 setState(() {
 _error = switch (e.code) {
 'invalid-credential' ||
@@ -41853,8 +46779,8 @@ child: Text(_signUp
 }
 }
 
-class ExamManagerApp extends StatelessWidget {
-const ExamManagerApp({super.key});
+class MaarifApp extends StatelessWidget {
+const MaarifApp({super.key});
 
 @override
 Widget build(BuildContext context) {
@@ -42343,7 +47269,7 @@ Future<void> syncTeacher() async {
 if (_student || oldEmail.isEmpty) return;
 try {
 final t = await db
-    .collection('teachers')
+    .teachersCol
     .where('email', isEqualTo: oldEmail.toLowerCase())
     .get();
 for (final d in t.docs) {
@@ -42695,7 +47621,7 @@ if (ok != true || !context.mounted) return;
 await _run(context, () async {
 final db = FirebaseFirestore.instance;
 await db.collection('users').doc(u.uid).delete();
-if (rec != null) await db.collection('teachers').doc(rec.id).delete();
+if (rec != null) await db.teachersCol.doc(rec.id).delete();
 if (u.role == 'student' && u.studentId.isNotEmpty) {
 try {
 // free the student record so it can be linked again
@@ -42950,8 +47876,12 @@ padding: EdgeInsets.all(12),
 child: Center(child: CircularProgressIndicator()),
 );
 }
-final accounts =
-snap.data!.docs.map(UserProfile.fromDoc).toList();
+// only the people of THIS school (a branch never sees the users of
+// another school; the main school only its own)
+final accounts = snap.data!.docs
+    .where((d) => _userInOpenSchool(d.data()))
+    .map(UserProfile.fromDoc)
+    .toList();
 // Everybody in Teachers must be here too: a teacher /
 // staff member without an account yet is listed as
 // "not signed in yet" (set up now, linked at the first
@@ -43483,11 +48413,44 @@ allSections: m['allSections'] == true,
 /// The teacher record whose saved email is [email] (case-insensitive for
 /// emails saved in lower case), or null.
 Future<TeacherInfo?> findTeacherByEmail(String email) async {
-final col = FirebaseFirestore.instance.collection('teachers');
+final col = FirebaseFirestore.instance.teachersCol;
 final e = email.trim();
 for (final v in {e.toLowerCase(), e}) {
 final q = await col.where('email', isEqualTo: v).limit(1).get();
 if (q.docs.isNotEmpty) return TeacherInfo.fromDoc(q.docs.first);
+}
+return null;
+}
+
+/// Like [findTeacherByEmail], but looks in the main school AND in every other
+/// school (teachers added by a branch admin are saved under that school).
+/// Used at sign in, when no school is open yet. Returns the teacher record
+/// and the id of the school it was found in ('' = the main school).
+String? teacherLookupError;
+
+Future<(TeacherInfo, String)?> findTeacherByEmailAnywhere(String email) async {
+teacherLookupError = null;
+final db = FirebaseFirestore.instance;
+final e = email.trim();
+Future<TeacherInfo?> inCol(CollectionReference<Map<String, dynamic>> col) async {
+for (final v in {e.toLowerCase(), e}) {
+try {
+final q = await col.where('email', isEqualTo: v).limit(1).get();
+if (q.docs.isNotEmpty) return TeacherInfo.fromDoc(q.docs.first);
+} catch (err) {
+// no permission for this school: try the next one, but remember it
+teacherLookupError = '$err';
+}
+}
+return null;
+}
+
+final main = await inCol(db.collection('teachers'));
+if (main != null) return (main, '');
+if (knownBranches.value.isEmpty) await loadBranches();
+for (final b in knownBranches.value) {
+final t = await inCol(db.collection('branches').doc(b.id).collection('teachers'));
+if (t != null) return (t, b.id);
 }
 return null;
 }
@@ -43498,7 +48461,7 @@ return null;
 Future<String?> userUidOfTeacher(String teacherId) async {
 final db = FirebaseFirestore.instance;
 final users = db.collection('users');
-final t = await db.collection('teachers').doc(teacherId).get();
+final t = await db.teachersCol.doc(teacherId).get();
 if (t.exists) {
 final mail = TeacherInfo.fromDoc(t).email.trim();
 for (final v in {mail.toLowerCase(), mail}) {
@@ -43768,7 +48731,7 @@ final u = FirebaseAuth.instance.currentUser;
 if (u == null) return null;
 try {
 final d = await FirebaseFirestore.instance
-    .collection('teachers')
+    .teachersCol
     .doc(u.uid)
     .get();
 if (d.exists) return TeacherInfo.fromDoc(d);
@@ -43909,7 +48872,8 @@ UserAvatar(uid: user?.uid ?? '', name: name, radius: 16),
 }
 
 class TeacherService {
-final _col = FirebaseFirestore.instance.collection('teachers');
+CollectionReference<Map<String, dynamic>> get _col =>
+FirebaseFirestore.instance.teachersCol;
 
 Stream<List<TeacherInfo>> watch() => _col.snapshots().map((s) {
 final l = s.docs.map(TeacherInfo.fromDoc).toList();
@@ -43949,6 +48913,7 @@ await users.doc(id).set({
 'role': 'teacher',
 'name': name,
 'email': email,
+if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
 'pendingLogin': true,
 'createdAt': FieldValue.serverTimestamp(),
 });
@@ -43986,6 +48951,7 @@ batch.set(db.collection('users').doc(t.id), {
 'role': 'teacher',
 'name': t.name.trim(),
 'email': t.email.trim().toLowerCase(),
+if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
 'pendingLogin': true,
 'createdAt': FieldValue.serverTimestamp(),
 });
@@ -44023,7 +48989,64 @@ await _ensureUser(ref.id, t);
 return ref.id;
 }
 
+CollectionReference<Map<String, dynamic>> get _deletedCol {
+final b = activeBranch.value;
+final db = FirebaseFirestore.instance;
+return b.isEmpty
+? db.collection('deletedTeachers')
+    : db.collection('branches').doc(b).collection('deletedTeachers');
+}
+
+/// The teachers / staff that were deleted (a copy was kept), newest first.
+Stream<List<Map<String, dynamic>>> watchDeleted() =>
+_deletedCol.snapshots().map((q) {
+final l = [
+for (final d in q.docs) {...d.data(), 'id': d.id}
+];
+l.sort((a, b) {
+final x = a['deletedAt'], y = b['deletedAt'];
+if (x is Timestamp && y is Timestamp) return y.compareTo(x);
+return 0;
+});
+return l;
+});
+
+/// Puts a deleted teacher / staff member back.
+Future<void> restore(String id) async {
+final ref = _deletedCol.doc(id);
+final d = await ref.get();
+if (!d.exists) throw Exception('No backup of this person was saved.');
+final m = Map<String, dynamic>.from(d.data()!);
+for (final k in ['deletedAt', 'deletedBy']) {
+m.remove(k);
+}
+if ((await _col.doc(id).get()).exists) {
+await ref.delete();
+return; // already back
+}
+await _col.doc(id).set(m);
+await ref.delete();
+try {
+final back = await _col.doc(id).get();
+await _ensureUser(id, TeacherInfo.fromDoc(back));
+} catch (_) {}
+}
+
 Future<void> delete(String id) async {
+// a copy is kept first, so the person can be restored
+// (Settings > Activity log > Students activity > Deleted teachers)
+try {
+final d = await _col.doc(id).get();
+if (d.exists) {
+await _deletedCol.doc(id).set({
+...?d.data(),
+'deletedAt': FieldValue.serverTimestamp(),
+'deletedBy': FirebaseAuth.instance.currentUser?.uid ?? '',
+});
+}
+} catch (e) {
+throw Exception('Could not keep a backup, so nothing was deleted ($e)');
+}
 await _col.doc(id).delete();
 // Remove the user entry too, but only while the person never signed in
 // (a real account is kept: it is managed in Settings > Users).
@@ -45398,7 +50421,7 @@ Widget build(BuildContext context) => StreamBuilder<UserProfile>(
 stream: UserProfile.watchMine(),
 builder: (context, snap) {
 // the Performance tab is for administrators only
-final admin = snap.data?.isAdmin == true;
+final admin = snap.data?.fullAccess == true;
 return DefaultTabController(
 key: ValueKey(admin),
 length: admin ? 3 : 2,
