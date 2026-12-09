@@ -30525,6 +30525,9 @@ FirebaseFirestore.instance
     .doc(widget.student.id)
     .snapshots();
 late Future<List<_AttEntry>> _attFuture = _loadAttendance();
+/// Attendance of the exam picked on the Results / Exam attendance tabs
+/// (the active exam until one is picked). The other tabs use _attFuture.
+late Future<List<_AttEntry>> _examAttFuture = _loadAttendance();
 late Future<Map<String, ResultMarks>> _resFuture = _loadResults();
 final Map<String, bool> _exp = {}; // exam card open / closed
 /// Exam picked on the Results tab only (null = the active exam). The other
@@ -30743,7 +30746,10 @@ value: e,
 child: Text(e == cur ? '$e (active)' : e),
 ),
 ],
-onChanged: (v) => setState(() => _resultsExam = v),
+onChanged: (v) => setState(() {
+_resultsExam = v;
+_examAttFuture = _loadAttendance(exam: v);
+}),
 ),
 ),
 ]),
@@ -30779,10 +30785,10 @@ color: Color(0xFF1565C0))),
 
 /// Every register (any section, any date) that has a mark for this
 /// student. Queries one field path, so no extra Firestore index is needed.
-Future<List<_AttEntry>> _loadAttendance() async {
+Future<List<_AttEntry>> _loadAttendance({String? exam}) async {
 final all = await _loadAttendanceOf(widget.student.id);
-final cur = appSettings.value.currentExam;
-// only the registers of the current / active exam
+final cur = exam ?? appSettings.value.currentExam;
+// only the registers of the chosen exam (the active exam by default)
 return cur.isEmpty
 ? all
     : [
@@ -31615,7 +31621,7 @@ if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 var attTotal = 0, attPresent = 0;
 try {
-final att = await _attFuture;
+final att = await _examAttFuture;
 attTotal = att.length;
 attPresent = att.where((e) => e.present).length;
 } catch (_) {}
@@ -32021,7 +32027,7 @@ icon: Icons.warning_amber_rounded),
 const SizedBox(height: 14),
 LayoutBuilder(builder: (context, box) {
 final attendance = FutureBuilder<List<_AttEntry>>(
-future: _attFuture,
+future: _examAttFuture,
 builder: (context, snap) {
 final l = snap.data ?? const <_AttEntry>[];
 final p = l.where((e) => e.present).length;
@@ -32191,7 +32197,7 @@ _examCard(views[i], i == 0),
 
 // ---------------- attendance tab ----------------
 Widget _attendanceTab() => FutureBuilder<List<_AttEntry>>(
-future: _attFuture,
+future: _examAttFuture,
 builder: (context, snap) {
 if (snap.hasError) {
 return _msg('Could not load attendance: ${snap.error}', Icons.error_outline);
@@ -32202,7 +32208,7 @@ return const Center(child: CircularProgressIndicator());
 return ListView(
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
-_examBadge(),
+_resultsExamPicker(const <String, ResultMarks>{}),
 if (_admin)
 Padding(
 padding: const EdgeInsets.only(bottom: 12),
@@ -32666,7 +32672,10 @@ FieldPath(['notes', e.sid]):
 });
 }
 if (!mounted) return;
-setState(() => _attFuture = _loadAttendance());
+setState(() {
+_attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exam: _resultsExam);
+});
 _snack('Attendance saved');
 } catch (e) {
 _snack('Could not save attendance: $e');
@@ -32692,7 +32701,10 @@ if (r.note.isNotEmpty) 'notes': {widget.student.id: r.note},
 'updatedAt': FieldValue.serverTimestamp(),
 }, SetOptions(merge: true));
 if (!mounted) return;
-setState(() => _attFuture = _loadAttendance());
+setState(() {
+_attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exam: _resultsExam);
+});
 _snack('Attendance added');
 } catch (e) {
 _snack('Could not add attendance: $e');
@@ -32723,6 +32735,7 @@ FieldPath(['notes', e.sid]): text.isEmpty ? FieldValue.delete() : text,
 if (!mounted) return;
 setState(() {
 _attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exam: _resultsExam);
 });
 messenger.showSnackBar(const SnackBar(content: Text('Note saved')));
 } catch (err) {
@@ -32875,6 +32888,7 @@ tooltip: 'Refresh',
 icon: const Icon(Icons.refresh),
 onPressed: () => setState(() {
 _attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exam: _resultsExam);
 _resFuture = _loadResults();
 _secFuture = _loadRealSection();
 }),
