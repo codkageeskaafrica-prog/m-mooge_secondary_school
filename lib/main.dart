@@ -32350,10 +32350,14 @@ padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
 picker,
 if (_admin) addBtn,
-if (views.length > 1) _combinedCard(views),
+// several exams ticked: ONE combined card; one exam: its report card
+if (views.length > 1)
+_combinedCard(views)
+else ...[
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
 _examCard(views[i], i == 0),
+],
 ],
 ),
 );
