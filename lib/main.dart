@@ -30007,13 +30007,18 @@ final Set<String> cheatedSubs;
 final bool cheatedAll, open;
 const _ExamView(this.exam, this.marks, this.counted, this.cheatedSubs,
 this.cheatedAll, this.open,
-{this.maxes, this.parts});
+{this.maxes, this.parts, this.examNames, this.examTotals});
 
 /// Combined card only: subject -> what the added mark is out of.
 final Map<String, double>? maxes;
 
-/// Combined card only: subject -> the marks that were added, e.g. "8 + 5".
-final Map<String, String>? parts;
+/// Combined card only: subject -> the mark of each exam (same order as
+/// [examNames]), "–" where an exam has no mark.
+final Map<String, List<String>>? parts;
+
+/// Combined card only: the exams that were added, and the total of each.
+final List<String>? examNames;
+final List<String>? examTotals;
 double get total => counted.values.fold(0.0, (a, b) => a + b);
 double? get average => counted.isEmpty ? null : total / counted.length;
 }
@@ -30825,8 +30830,9 @@ _examAttFuture = _loadAttendance(exams: _chosen);
 });
 }
 
-/// The picked exams joined into ONE report card: every subject's marks are
-/// ADDED (Monthly1 8 + Mid-term 5 = 13) and it is out of the added maximums.
+/// The picked exams joined into ONE report card: a column for each exam's
+/// mark, then the ADDED total (Monthly1 8 + Mid-term 5 = 13), out of the
+/// added maximums.
 _ExamView _combinedView(List<_ExamView> views) {
 final form = widget.section.form;
 final known = <String>{for (final v in views) ...v.counted.keys};
@@ -30837,7 +30843,7 @@ if (known.contains(x)) x,
 ];
 final marks = <String, double>{};
 final maxes = <String, double>{};
-final parts = <String, String>{};
+final parts = <String, List<String>>{};
 for (final sub in subjects) {
 var sum = 0.0, mx = 0.0;
 final shown = <String>[];
@@ -30853,11 +30859,14 @@ shown.add(_fmtMark(m));
 }
 marks[sub] = sum;
 maxes[sub] = mx;
-parts[sub] = shown.join(' + ');
+parts[sub] = shown;
 }
 return _ExamView(views.map((v) => v.exam).join(' + '), marks,
 Map<String, double>.of(marks), <String>{}, false, true,
-maxes: maxes, parts: parts);
+maxes: maxes,
+parts: parts,
+examNames: [for (final v in views) v.exam],
+examTotals: [for (final v in views) _fmtMark(v.total)]);
 }
 
 /// Tells which exam the Results / Exam attendance tabs are showing.
@@ -31848,6 +31857,8 @@ final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
 // combined card: every subject is out of the SUM of the exams' maximums
 final combined = v.maxes != null;
+// width of each exam column on the combined card
+final ew = (v.examNames?.length ?? 0) > 2 ? 46.0 : 56.0;
 final combinedMax = combined
 ? [for (final x in v.counted.keys) v.maxes![x] ?? 0.0]
     .fold(0.0, (a, b) => a + b)
@@ -31922,20 +31933,10 @@ color: i.isOdd ? _rcZebra : Colors.white,
 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
 child: Row(children: [
 td('${i + 1}', w: 24, color: Colors.black45, size: 12),
-if (v.parts?[sub] == null)
-td(sub, left: true, bold: true)
-else
-Expanded(
-child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-Text(sub,
-style: const TextStyle(
-fontSize: 13.5,
-fontWeight: FontWeight.w800,
-color: Colors.black87)),
-Text(v.parts![sub]!,
-style: const TextStyle(fontSize: 11, color: Colors.black45)),
-]),
-),
+td(sub, left: true, bold: true),
+if (v.parts != null)
+for (final p in v.parts![sub] ?? const <String>[])
+td(p, w: ew, color: Colors.black54, size: 12.5),
 if (cheated)
 td('Cheated', w: 100, color: kCheatColor, bold: true, size: 12.5)
 else ...[
@@ -32071,6 +32072,8 @@ padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
 child: Row(children: [
 th('#', w: 24),
 th('SUBJECT', left: true),
+if (v.examNames != null)
+for (final x in v.examNames!) th(x, w: ew),
 th('MARKS', w: 54),
 th('MAX', w: 44),
 th('GRADE', w: 40),
@@ -32086,6 +32089,9 @@ padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
 child: Row(children: [
 td('', w: 24),
 td('Grand Total', left: true, bold: true, color: _rcNavy),
+if (v.examTotals != null)
+for (final tt in v.examTotals!)
+td(tt, w: ew, bold: true, color: _rcNavy, size: 12.5),
 td(_fmtMark(v.total), w: 54, bold: true, color: _rcNavy),
 td(_fmtMark(totalMax), w: 44, bold: true, color: _rcNavy, size: 12.5),
 td(gs, w: 40, bold: true, color: _gradeColor(gs)),
