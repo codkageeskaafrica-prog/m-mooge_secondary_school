@@ -6103,9 +6103,20 @@ class ExamService {
         for (final l in [...AppSettings.gradeLetters, 'F'])
           if ((gradeCount[l] ?? 0) > 0) '$l: ${gradeCount[l]}'
       ].join('   ');
-      final infoLine = sum
+      // exams ticked for the report that have no mark at all for these
+      // students: they add nothing, so say so instead of silently showing
+      // the other exam only
+      final noMarksExams = [
+        for (final e in exams)
+          if (!g.rows.any((r) => r.subjectRaw.values.any((m) => m[e] != null)))
+            e
+      ];
+      final infoLine = (sum
           ? 'Total of: ${exams.join(' + ')}'
-          : 'Weights: ${exams.map((e) => '$e ${_n1((weights[e] ?? 0) / total * 100)}%').join('  |  ')}';
+          : 'Weights: ${exams.map((e) => '$e ${_n1((weights[e] ?? 0) / total * 100)}%').join('  |  ')}') +
+          (noMarksExams.isEmpty
+              ? ''
+              : '  |  No marks entered yet: ${noMarksExams.join(', ')}');
 
       doc.addPage(pw.MultiPage(
         maxPages: 100000,
@@ -30532,7 +30543,11 @@ late Future<Map<String, ResultMarks>> _resFuture = _loadResults();
 final Map<String, bool> _exp = {}; // exam card open / closed
 /// Exam picked on the Results tab only (null = the active exam). The other
 /// tabs keep using the active exam.
-String? _resultsExam;
+Set<String> _pickedExams = <String>{};
+
+/// The exams picked on the Results / Exam attendance tabs (null = the
+/// active exam).
+Set<String>? get _chosen => _pickedExams.isEmpty ? null : _pickedExams;
 bool _printing = false;
 late Future<_RealSection> _secFuture = _loadRealSection();
 /// True for an administrator: may edit everything here.
@@ -30639,14 +30654,15 @@ return m[widget.student.id] ?? (_twin == null ? null : m[_twin]);
 
 /// The exams to show: a teacher only sees the open exams and the subjects
 /// they teach; an administrator sees everything.
-List<_ExamView> _views(Map<String, ResultMarks> data, {String? exam}) {
+List<_ExamView> _views(Map<String, ResultMarks> data, {Set<String>? exams}) {
 final t = teacherScope.value;
 final st = appSettings.value;
 final out = <_ExamView>[];
-final only = exam ?? st.currentExam;
+final only = exams ??
+(st.currentExam.isEmpty ? <String>{} : <String>{st.currentExam});
 for (final e in data.keys) {
-// only the chosen exam (the current / active exam unless one was picked)
-if (only.isNotEmpty && e != only) continue;
+// only the chosen exams (the current / active exam unless some were picked)
+if (only.isNotEmpty && !only.contains(e)) continue;
 final open = st.isExamOpen(e);
 if (t.restricted && !open) continue;
 final entry = _cheatOf(e);
@@ -30703,18 +30719,25 @@ add(e);
 return out;
 }
 
-/// Lets the person look at the result of any exam. Only the Results tab
-/// uses this choice; the other tabs keep showing the active exam.
+/// Lets the person pick one or SEVERAL exams. Only the Results and Exam
+/// attendance tabs use this choice; the other tabs keep the active exam.
 Widget _resultsExamPicker(Map<String, ResultMarks> data) {
 final cur = appSettings.value.currentExam;
 final choices = _resultExamChoices(data);
-final value = _resultsExam ?? (cur.isNotEmpty ? cur : null);
+final label = _pickedExams.isEmpty
+? (cur.isEmpty ? 'All exams' : '$cur (active)')
+    : _pickedExams.length <= 2
+? _pickedExams.join(' + ')
+    : '${_pickedExams.length} exams';
 return Padding(
 padding: const EdgeInsets.only(bottom: 10),
 child: Align(
 alignment: Alignment.centerLeft,
+child: InkWell(
+borderRadius: BorderRadius.circular(20),
+onTap: () => _pickExams(choices),
 child: Container(
-padding: const EdgeInsets.only(left: 12, right: 6),
+padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
 decoration: BoxDecoration(
 color: const Color(0xFFE3F2FD),
 borderRadius: BorderRadius.circular(20),
@@ -30723,38 +30746,176 @@ child: Row(mainAxisSize: MainAxisSize.min, children: [
 const Icon(Icons.assignment_outlined,
 size: 15, color: Color(0xFF1565C0)),
 const SizedBox(width: 6),
-const Text('Exam:',
-style: TextStyle(
-fontSize: 12.5,
-fontWeight: FontWeight.w700,
-color: Color(0xFF1565C0))),
-const SizedBox(width: 6),
-DropdownButtonHideUnderline(
-child: DropdownButton<String>(
-value: value,
-isDense: true,
-hint: const Text('All exams'),
-borderRadius: BorderRadius.circular(12),
+Flexible(
+child: Text('Exam: $label',
+overflow: TextOverflow.ellipsis,
 style: const TextStyle(
 fontSize: 12.5,
 fontWeight: FontWeight.w700,
-color: Color(0xFF1565C0)),
-items: [
+color: Color(0xFF1565C0))),
+),
+const SizedBox(width: 4),
+const Icon(Icons.arrow_drop_down, color: Color(0xFF1565C0)),
+]),
+),
+),
+),
+);
+}
+
+/// Tick one or more exams. Two or more show the combined (added) marks of
+/// every subject.
+Future<void> _pickExams(List<String> choices) async {
+final cur = appSettings.value.currentExam;
+final sel = <String>{
+if (_pickedExams.isNotEmpty) ..._pickedExams else if (cur.isNotEmpty) cur
+};
+final res = await showDialog<Set<String>>(
+context: context,
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setD) => AlertDialog(
+title: const Text('Choose exams'),
+content: SizedBox(
+width: 360,
+child: SingleChildScrollView(
+child: Column(mainAxisSize: MainAxisSize.min, children: [
 for (final e in choices)
-DropdownMenuItem<String>(
-value: e,
-child: Text(e == cur ? '$e (active)' : e),
-),
-],
-onChanged: (v) => setState(() {
-_resultsExam = v;
-_examAttFuture = _loadAttendance(exam: v);
+CheckboxListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+value: sel.contains(e),
+title: Text(e == cur ? '$e (active)' : e),
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.add(e);
+} else {
+sel.remove(e);
+}
 }),
-),
 ),
 ]),
 ),
 ),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+TextButton(
+onPressed: () => Navigator.pop(ctx, <String>{}),
+child: const Text('Active exam')),
+FilledButton(
+onPressed:
+sel.isEmpty ? null : () => Navigator.pop(ctx, Set<String>.of(sel)),
+child: const Text('Show')),
+],
+),
+),
+);
+if (res == null || !mounted) return;
+setState(() {
+_pickedExams = res;
+_examAttFuture = _loadAttendance(exams: _chosen);
+});
+}
+
+/// The marks of the picked exams ADDED subject by subject for this student.
+Widget _combinedCard(List<_ExamView> views) {
+final form = SchoolService.formOf(widget.student);
+final known = <String>{for (final v in views) ...v.counted.keys};
+final subjects = <String>[
+for (final x in ExamService.subjects)
+if (known.contains(x)) x,
+...(known.where((x) => !ExamService.subjects.contains(x)).toList()..sort()),
+];
+var grand = 0.0, grandMax = 0.0;
+Widget c(String t, {bool bold = false, bool left = false, Color? color}) =>
+Padding(
+padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+child: Text(t,
+textAlign: left ? TextAlign.left : TextAlign.center,
+style: TextStyle(
+fontSize: 12.5,
+fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
+color: color)),
+);
+final rows = <TableRow>[
+TableRow(
+decoration: const BoxDecoration(color: Color(0xFFEFF3F8)),
+children: [
+c('Subject', bold: true, left: true),
+for (final v in views) c(v.exam, bold: true),
+c('Total', bold: true),
+],
+),
+];
+for (final sub in subjects) {
+var sum = 0.0;
+final cells = <Widget>[];
+for (final v in views) {
+final m = v.counted[sub];
+if (m == null) {
+cells.add(c('-'));
+} else {
+sum += m;
+grandMax += maxMarkOf(v.exam, form);
+cells.add(c(_f1(m)));
+}
+}
+grand += sum;
+rows.add(TableRow(children: [
+c(sub, left: true),
+...cells,
+c(_f1(sum), bold: true),
+]));
+}
+final pct = grandMax > 0 ? grand / grandMax * 100 : null;
+final gr = pct == null ? null : _gradeOf(pct, form: form);
+rows.add(TableRow(
+decoration: const BoxDecoration(color: Color(0xFFEFF3F8)),
+children: [
+c('Total', bold: true, left: true),
+for (final v in views) c(_f1(v.total), bold: true),
+c(_f1(grand), bold: true),
+],
+));
+return Container(
+margin: const EdgeInsets.only(bottom: 14),
+padding: const EdgeInsets.all(14),
+decoration: BoxDecoration(
+color: Colors.white,
+borderRadius: BorderRadius.circular(20),
+border: Border.all(color: const Color(0xFFE0E6ED)),
+),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+const Text('Combined result',
+style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+const SizedBox(height: 2),
+Text(views.map((v) => v.exam).join(' + '),
+style: const TextStyle(fontSize: 12, color: Colors.black54)),
+const SizedBox(height: 8),
+Table(
+columnWidths: <int, TableColumnWidth>{
+0: const FlexColumnWidth(2.2),
+for (var i = 0; i < views.length; i++) i + 1: const FlexColumnWidth(1.3),
+views.length + 1: const FlexColumnWidth(1.2),
+},
+border: const TableBorder(
+horizontalInside: BorderSide(color: Color(0xFFE8ECF1))),
+children: rows,
+),
+const SizedBox(height: 10),
+Wrap(spacing: 14, runSpacing: 4, children: [
+Text('Total ${_f1(grand)} out of ${_f1(grandMax)}',
+style: const TextStyle(fontWeight: FontWeight.w700)),
+if (pct != null)
+Text('${_f1(pct)}%',
+style: const TextStyle(fontWeight: FontWeight.w700)),
+if (gr != null)
+Text('Grade $gr',
+style: TextStyle(
+fontWeight: FontWeight.w800, color: _gradeColor(gr))),
+]),
+]),
 );
 }
 
@@ -30785,15 +30946,18 @@ color: Color(0xFF1565C0))),
 
 /// Every register (any section, any date) that has a mark for this
 /// student. Queries one field path, so no extra Firestore index is needed.
-Future<List<_AttEntry>> _loadAttendance({String? exam}) async {
+Future<List<_AttEntry>> _loadAttendance({Set<String>? exams}) async {
 final all = await _loadAttendanceOf(widget.student.id);
-final cur = exam ?? appSettings.value.currentExam;
-// only the registers of the chosen exam (the active exam by default)
+final cur = exams ??
+(appSettings.value.currentExam.isEmpty
+? <String>{}
+    : <String>{appSettings.value.currentExam});
+// only the registers of the chosen exams (the active exam by default)
 return cur.isEmpty
 ? all
     : [
 for (final e in all)
-if (e.belongsToExam(cur)) e
+if (cur.any((x) => e.belongsToExam(x))) e
 ];
 }
 
@@ -32151,9 +32315,11 @@ return const Center(child: CircularProgressIndicator());
 return ValueListenableBuilder<Map<String, Map<String, CheatEntry>>>(
 valueListenable: CheatService.byExam,
 builder: (context, _, __) {
-final views = _views(snap.data!, exam: _resultsExam);
+final views = _views(snap.data!, exams: _chosen);
 final picker = _resultsExamPicker(snap.data!);
-final shownExam = _resultsExam ?? appSettings.value.currentExam;
+final shownExam = _pickedExams.isEmpty
+? appSettings.value.currentExam
+    : _pickedExams.join(' + ');
 final addBtn = Padding(
 padding: const EdgeInsets.only(bottom: 12),
 child: Align(
@@ -32184,6 +32350,7 @@ padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
 picker,
 if (_admin) addBtn,
+if (views.length > 1) _combinedCard(views),
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
 _examCard(views[i], i == 0),
@@ -32674,7 +32841,7 @@ FieldPath(['notes', e.sid]):
 if (!mounted) return;
 setState(() {
 _attFuture = _loadAttendance();
-_examAttFuture = _loadAttendance(exam: _resultsExam);
+_examAttFuture = _loadAttendance(exams: _chosen);
 });
 _snack('Attendance saved');
 } catch (e) {
@@ -32703,7 +32870,7 @@ if (r.note.isNotEmpty) 'notes': {widget.student.id: r.note},
 if (!mounted) return;
 setState(() {
 _attFuture = _loadAttendance();
-_examAttFuture = _loadAttendance(exam: _resultsExam);
+_examAttFuture = _loadAttendance(exams: _chosen);
 });
 _snack('Attendance added');
 } catch (e) {
@@ -32735,7 +32902,7 @@ FieldPath(['notes', e.sid]): text.isEmpty ? FieldValue.delete() : text,
 if (!mounted) return;
 setState(() {
 _attFuture = _loadAttendance();
-_examAttFuture = _loadAttendance(exam: _resultsExam);
+_examAttFuture = _loadAttendance(exams: _chosen);
 });
 messenger.showSnackBar(const SnackBar(content: Text('Note saved')));
 } catch (err) {
@@ -32888,7 +33055,7 @@ tooltip: 'Refresh',
 icon: const Icon(Icons.refresh),
 onPressed: () => setState(() {
 _attFuture = _loadAttendance();
-_examAttFuture = _loadAttendance(exam: _resultsExam);
+_examAttFuture = _loadAttendance(exams: _chosen);
 _resFuture = _loadResults();
 _secFuture = _loadRealSection();
 }),
