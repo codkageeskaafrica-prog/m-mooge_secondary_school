@@ -96661,12 +96661,13 @@ if(r.length===0){n=k.G0(p.length===0?"No results yet for this student.":"No resu
 j=A.a([q],t.p)
 if(k.Q)j.push(o)
 j.push(n)
-return A.dY(j,B.mN,l,l,!1)}j=A.a([q],t.p)
-if(k.Q)j.push(o)
-if(r.length>1)j.push(k.aDi(r))
-j.push(k.aRX(r))
+return A.dY(j,B.mN,l,l,!1)}j=t.p
+i=A.a([q],j)
+if(k.Q)i.push(o)
+if(r.length>1)i.push(k.aDi(r))
+else{j=A.a([k.aRX(r)],j)
 for(m=0;m<r.length;++m)j.push(k.aGX(r[m],m===0))
-return A.bWu(A.dY(j,B.mN,B.hm,l,!1),new A.bED(k))},
+B.e.E(i,j)}return A.bWu(A.dY(i,B.mN,B.hm,l,!1),new A.bED(k))},
 $S:580}
 A.bEC.prototype={
 $0(){var s=this.b.b
