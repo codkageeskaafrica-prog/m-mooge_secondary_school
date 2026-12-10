@@ -30030,7 +30030,11 @@ final String subject, grade;
 final double? mark;
 final double max;
 final bool cheated;
-const _RcRow(this.subject, this.mark, this.max, this.grade, this.cheated);
+
+/// Combined card only: the mark of each exam, same order as _RcData.examNames.
+final List<String> parts;
+const _RcRow(this.subject, this.mark, this.max, this.grade, this.cheated,
+{this.parts = const <String>[]});
 }
 
 class _RcData {
@@ -30043,8 +30047,13 @@ final bool cheatedAll, belowMin;
 final List<String> scale;
 final List<String> missing; // subjects that have no mark
 final int attTotal, attPresent, attAbsent;
+
+/// Combined card only: the exams that were added and the total of each.
+final List<String> examNames, examTotals;
 const _RcData({
 this.missing = const [],
+this.examNames = const [],
+this.examTotals = const [],
 required this.name,
 required this.studentNo,
 required this.className,
@@ -30224,7 +30233,7 @@ child: pw.Image(logoImg, height: 52, fit: pw.BoxFit.contain),
 ),
 ),
 pw.Column(children: [
-pw.Text('REPORT CARD',
+pw.Text(d.examNames.isEmpty ? 'REPORT CARD' : 'COMBINED REPORT CARD',
 style: pw.TextStyle(
 fontSize: 19,
 letterSpacing: 4,
@@ -30265,12 +30274,14 @@ pw.Expanded(child: pw.Container(height: 1, color: line)),
 pw.SizedBox(height: 5),
 pw.Table(
 border: pw.TableBorder.all(color: line, width: 0.6),
-columnWidths: const {
-0: pw.FixedColumnWidth(28),
-1: pw.FlexColumnWidth(),
-2: pw.FixedColumnWidth(70),
-3: pw.FixedColumnWidth(60),
-4: pw.FixedColumnWidth(56),
+columnWidths: <int, pw.TableColumnWidth>{
+0: const pw.FixedColumnWidth(28),
+1: const pw.FlexColumnWidth(),
+for (var i = 0; i < d.examNames.length; i++)
+2 + i: pw.FixedColumnWidth(d.examNames.length > 3 ? 48 : 62),
+2 + d.examNames.length: const pw.FixedColumnWidth(70),
+3 + d.examNames.length: const pw.FixedColumnWidth(60),
+4 + d.examNames.length: const pw.FixedColumnWidth(56),
 },
 children: [
 pw.TableRow(
@@ -30279,6 +30290,8 @@ children: [
 cell('#', bold: true, color: PdfColors.white, size: 9.5),
 cell('SUBJECT',
 bold: true, left: true, color: PdfColors.white, size: 9.5),
+for (final x in d.examNames)
+cell(x, bold: true, color: PdfColors.white, size: 8.5),
 cell('MARKS',
 bold: true, color: PdfColors.white, size: 9.5),
 cell('MAX', bold: true, color: PdfColors.white, size: 9.5),
@@ -30293,6 +30306,7 @@ pw.BoxDecoration(color: i.isOdd ? zebra : PdfColors.white),
 children: [
 cell('${i + 1}'),
 cell(d.rows[i].subject, left: true, bold: true),
+for (final p in d.rows[i].parts) cell(p),
 d.rows[i].cheated
 ? cell('Cheated', bold: true, color: red, size: 9.5)
     : cell(d.rows[i].mark == null ? '-' : m(d.rows[i].mark!),
@@ -30315,6 +30329,7 @@ decoration: const pw.BoxDecoration(color: zebra),
 children: [
 cell(''),
 cell('Grand Total', left: true, bold: true, color: navy),
+for (final tt in d.examTotals) cell(tt, bold: true, color: navy),
 cell(m(d.total), bold: true, color: navy),
 cell(m(d.totalMax), bold: true, color: navy),
 cell(d.grade ?? '-',
@@ -31718,7 +31733,14 @@ color: _gradeColor(g))),
 Future<_RcData> _cardData(_ExamView v) async {
 final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
-final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
+final combined = v.maxes != null;
+final combinedMax = combined
+? [for (final x in v.counted.keys) v.maxes![x] ?? 0.0]
+    .fold(0.0, (a, b) => a + b)
+    : 0.0;
+final maxMark = combined
+? (v.counted.isEmpty ? 100.0 : combinedMax / v.counted.length)
+    : (limits.maxMark > 0 ? limits.maxMark : 100.0);
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final subs = <String>[
 for (final s in ExamService.subjects)
@@ -31744,14 +31766,17 @@ try {
 year = (await ExamService().getHeading()).academicYear;
 } catch (_) {}
 final st = appSettings.value;
-final totalMax =
-limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length;
+final totalMax = combined
+? combinedMax
+    : (limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length);
 return _RcData(
 name: widget.student.name,
 studentNo: widget.student.studentNo,
 className: widget.section.fullName,
 form: widget.section.form,
 exam: v.exam,
+examNames: v.examNames ?? const <String>[],
+examTotals: v.examTotals ?? const <String>[],
 year: year,
 issued: DateFormat('dd-MM-yyyy').format(DateTime.now()),
 missing: missing,
@@ -31760,9 +31785,13 @@ for (final s in subs)
 _RcRow(
 s,
 v.marks[s],
-maxMark,
-v.marks[s] == null ? '-' : _gradeOf(v.marks[s]!, max: maxMark, form: widget.section.form),
+v.maxes?[s] ?? maxMark,
+v.marks[s] == null
+? '-'
+    : _gradeOf(v.marks[s]!,
+max: v.maxes?[s] ?? maxMark, form: widget.section.form),
 v.cheatedAll || v.cheatedSubs.contains(s),
+parts: v.parts?[s] ?? const <String>[],
 ),
 ],
 total: v.total,
@@ -31771,7 +31800,8 @@ average: avg,
 percent: avg == null || maxMark <= 0 ? null : avg / maxMark * 100,
 grade: g,
 cheatedAll: v.cheatedAll,
-belowMin: limits.totalMin > 0 && avg != null && v.total < limits.totalMin,
+belowMin:
+!combined && limits.totalMin > 0 && avg != null && v.total < limits.totalMin,
 scale: [
 for (var i = 0; i < st.gradesFor(widget.section.form).length; i++)
 '${AppSettings.gradeLetters[i]} >= ${_fmtMark(st.gradesFor(widget.section.form)[i])}',
@@ -32198,7 +32228,6 @@ Expanded(child: scale),
     : Column(children: [attendance, const SizedBox(height: 10), scale]);
 }),
 const SizedBox(height: 14),
-if (!combined)
 Row(children: [
 FilledButton.icon(
 style: FilledButton.styleFrom(backgroundColor: _rcNavy),
@@ -32210,10 +32239,10 @@ height: 16,
 child: CircularProgressIndicator(
 strokeWidth: 2, color: Colors.white))
     : const Icon(Icons.print, size: 18),
-label: const Text('Print report card'),
+label: Text(combined ? 'Print combined report card' : 'Print report card'),
 ),
 const SizedBox(width: 8),
-if (_admin)
+if (_admin && !combined)
 _smallBtn(Icons.edit_outlined, 'Edit marks',
 () => _editMarks(v.exam, v.marks)),
 ]),
