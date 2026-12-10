@@ -30006,7 +30006,14 @@ final Map<String, double> counted;
 final Set<String> cheatedSubs;
 final bool cheatedAll, open;
 const _ExamView(this.exam, this.marks, this.counted, this.cheatedSubs,
-this.cheatedAll, this.open);
+this.cheatedAll, this.open,
+{this.maxes, this.parts});
+
+/// Combined card only: subject -> what the added mark is out of.
+final Map<String, double>? maxes;
+
+/// Combined card only: subject -> the marks that were added, e.g. "8 + 5".
+final Map<String, String>? parts;
 double get total => counted.values.fold(0.0, (a, b) => a + b);
 double? get average => counted.isEmpty ? null : total / counted.length;
 }
@@ -30818,105 +30825,39 @@ _examAttFuture = _loadAttendance(exams: _chosen);
 });
 }
 
-/// The marks of the picked exams ADDED subject by subject for this student.
-Widget _combinedCard(List<_ExamView> views) {
-final form = SchoolService.formOf(widget.student);
+/// The picked exams joined into ONE report card: every subject's marks are
+/// ADDED (Monthly1 8 + Mid-term 5 = 13) and it is out of the added maximums.
+_ExamView _combinedView(List<_ExamView> views) {
+final form = widget.section.form;
 final known = <String>{for (final v in views) ...v.counted.keys};
 final subjects = <String>[
 for (final x in ExamService.subjects)
 if (known.contains(x)) x,
 ...(known.where((x) => !ExamService.subjects.contains(x)).toList()..sort()),
 ];
-var grand = 0.0, grandMax = 0.0;
-Widget c(String t, {bool bold = false, bool left = false, Color? color}) =>
-Padding(
-padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-child: Text(t,
-textAlign: left ? TextAlign.left : TextAlign.center,
-style: TextStyle(
-fontSize: 12.5,
-fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
-color: color)),
-);
-final rows = <TableRow>[
-TableRow(
-decoration: const BoxDecoration(color: Color(0xFFEFF3F8)),
-children: [
-c('Subject', bold: true, left: true),
-for (final v in views) c(v.exam, bold: true),
-c('Total', bold: true),
-],
-),
-];
+final marks = <String, double>{};
+final maxes = <String, double>{};
+final parts = <String, String>{};
 for (final sub in subjects) {
-var sum = 0.0;
-final cells = <Widget>[];
+var sum = 0.0, mx = 0.0;
+final shown = <String>[];
 for (final v in views) {
 final m = v.counted[sub];
 if (m == null) {
-cells.add(c('-'));
+shown.add('–');
 } else {
 sum += m;
-grandMax += maxMarkOf(v.exam, form);
-cells.add(c(_f1(m)));
+mx += maxMarkOf(v.exam, form);
+shown.add(_fmtMark(m));
 }
 }
-grand += sum;
-rows.add(TableRow(children: [
-c(sub, left: true),
-...cells,
-c(_f1(sum), bold: true),
-]));
+marks[sub] = sum;
+maxes[sub] = mx;
+parts[sub] = shown.join(' + ');
 }
-final pct = grandMax > 0 ? grand / grandMax * 100 : null;
-final gr = pct == null ? null : _gradeOf(pct, form: form);
-rows.add(TableRow(
-decoration: const BoxDecoration(color: Color(0xFFEFF3F8)),
-children: [
-c('Total', bold: true, left: true),
-for (final v in views) c(_f1(v.total), bold: true),
-c(_f1(grand), bold: true),
-],
-));
-return Container(
-margin: const EdgeInsets.only(bottom: 14),
-padding: const EdgeInsets.all(14),
-decoration: BoxDecoration(
-color: Colors.white,
-borderRadius: BorderRadius.circular(20),
-border: Border.all(color: const Color(0xFFE0E6ED)),
-),
-child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-const Text('Combined result',
-style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
-const SizedBox(height: 2),
-Text(views.map((v) => v.exam).join(' + '),
-style: const TextStyle(fontSize: 12, color: Colors.black54)),
-const SizedBox(height: 8),
-Table(
-columnWidths: <int, TableColumnWidth>{
-0: const FlexColumnWidth(2.2),
-for (var i = 0; i < views.length; i++) i + 1: const FlexColumnWidth(1.3),
-views.length + 1: const FlexColumnWidth(1.2),
-},
-border: const TableBorder(
-horizontalInside: BorderSide(color: Color(0xFFE8ECF1))),
-children: rows,
-),
-const SizedBox(height: 10),
-Wrap(spacing: 14, runSpacing: 4, children: [
-Text('Total ${_f1(grand)} out of ${_f1(grandMax)}',
-style: const TextStyle(fontWeight: FontWeight.w700)),
-if (pct != null)
-Text('${_f1(pct)}%',
-style: const TextStyle(fontWeight: FontWeight.w700)),
-if (gr != null)
-Text('Grade $gr',
-style: TextStyle(
-fontWeight: FontWeight.w800, color: _gradeColor(gr))),
-]),
-]),
-);
+return _ExamView(views.map((v) => v.exam).join(' + '), marks,
+Map<String, double>.of(marks), <String>{}, false, true,
+maxes: maxes, parts: parts);
 }
 
 /// Tells which exam the Results / Exam attendance tabs are showing.
@@ -31905,7 +31846,15 @@ color: fill == null ? Colors.black54 : color)),
 Widget _examCard(_ExamView v, bool expanded) {
 final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
-final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
+// combined card: every subject is out of the SUM of the exams' maximums
+final combined = v.maxes != null;
+final combinedMax = combined
+? [for (final x in v.counted.keys) v.maxes![x] ?? 0.0]
+    .fold(0.0, (a, b) => a + b)
+    : 0.0;
+final maxMark = combined
+? (v.counted.isEmpty ? 100.0 : combinedMax / v.counted.length)
+    : (limits.maxMark > 0 ? limits.maxMark : 100.0);
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final gs = g ?? 'F'; // grade used where an average exists
 final subs = <String>[
@@ -31922,10 +31871,11 @@ for (final s in ExamService.subjects)
 if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 final belowMin =
-limits.totalMin > 0 && avg != null && v.total < limits.totalMin;
+!combined && limits.totalMin > 0 && avg != null && v.total < limits.totalMin;
 final passed = !v.cheatedAll && avg != null && g != 'F' && !belowMin;
-final totalMax =
-limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length;
+final totalMax = combined
+? combinedMax
+    : (limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length);
 final pct = avg == null || maxMark <= 0 ? null : avg / maxMark * 100;
 final open = _exp[v.exam] ?? expanded;
 final st = appSettings.value;
@@ -31960,7 +31910,8 @@ return w == null ? Expanded(child: x) : SizedBox(width: w, child: x);
 Widget subjectRow(int i, String sub) {
 final cheated = v.cheatedAll || v.cheatedSubs.contains(sub);
 final mark = v.marks[sub];
-final gr = mark == null ? null : _gradeOf(mark, max: maxMark, form: widget.section.form);
+final rowMax = v.maxes?[sub] ?? maxMark;
+final gr = mark == null ? null : _gradeOf(mark, max: rowMax, form: widget.section.form);
 final c = cheated
 ? kCheatColor
     : gr == null
@@ -31971,12 +31922,25 @@ color: i.isOdd ? _rcZebra : Colors.white,
 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
 child: Row(children: [
 td('${i + 1}', w: 24, color: Colors.black45, size: 12),
-td(sub, left: true, bold: true),
+if (v.parts?[sub] == null)
+td(sub, left: true, bold: true)
+else
+Expanded(
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Text(sub,
+style: const TextStyle(
+fontSize: 13.5,
+fontWeight: FontWeight.w800,
+color: Colors.black87)),
+Text(v.parts![sub]!,
+style: const TextStyle(fontSize: 11, color: Colors.black45)),
+]),
+),
 if (cheated)
 td('Cheated', w: 100, color: kCheatColor, bold: true, size: 12.5)
 else ...[
 td(mark == null ? '–' : _fmtMark(mark), w: 54, color: c, bold: true),
-td(_fmtMark(maxMark), w: 44, color: Colors.black54, size: 12.5),
+td(_fmtMark(rowMax), w: 44, color: Colors.black54, size: 12.5),
 td(gr ?? '–', w: 40, color: c, bold: true),
 ],
 ]),
@@ -32007,7 +31971,7 @@ child: logo.bytes != null
 const SizedBox(width: 12),
 Expanded(
 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-const Text('REPORT CARD',
+Text(combined ? 'COMBINED REPORT CARD' : 'REPORT CARD',
 style: TextStyle(
 fontSize: 10.5,
 letterSpacing: 3,
@@ -32033,6 +31997,8 @@ v.cheatedAll
 ? 'Marked as cheated'
     : avg == null
 ? 'No marks counted'
+    : combined
+? 'Total ${_fmtMark(v.total)} / ${_fmtMark(totalMax)} · ${(avg / maxMark * 100).toStringAsFixed(1)}%'
     : 'Average ${_f1(avg)} · Total ${_fmtMark(v.total)}',
 style: const TextStyle(fontSize: 12, color: Colors.white70)),
 ]),
@@ -32160,7 +32126,9 @@ const SizedBox(height: 14),
 Row(children: [
 _rcBox('${_fmtMark(v.total)} / ${_fmtMark(totalMax)}', 'TOTAL', size: 14),
 const SizedBox(width: 6),
-_rcBox(_f1(avg), 'AVERAGE', color: _gradeColor(gs)),
+_rcBox(combined ? '${(avg / maxMark * 100).toStringAsFixed(1)}%' : _f1(avg),
+combined ? 'PERCENT' : 'AVERAGE',
+color: _gradeColor(gs)),
 const SizedBox(width: 6),
 _rcBox(gs, 'GRADE', color: _gradeColor(gs), size: 20),
 const SizedBox(width: 6),
@@ -32224,6 +32192,7 @@ Expanded(child: scale),
     : Column(children: [attendance, const SizedBox(height: 10), scale]);
 }),
 const SizedBox(height: 14),
+if (!combined)
 Row(children: [
 FilledButton.icon(
 style: FilledButton.styleFrom(backgroundColor: _rcNavy),
@@ -32352,7 +32321,7 @@ picker,
 if (_admin) addBtn,
 // several exams ticked: ONE combined card; one exam: its report card
 if (views.length > 1)
-_combinedCard(views)
+_examCard(_combinedView(views), true)
 else ...[
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
