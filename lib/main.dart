@@ -38818,24 +38818,126 @@ class _FinanceHomeState extends State<FinanceScreen> {
 int _page = 0;
 
 @override
-Widget build(BuildContext context) => Scaffold(
-body: IndexedStack(
+Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+// Wide screen: the three buttons sit in the blank area on the left,
+// under the page title. Narrow screen: bar at the bottom.
+final side = box.maxWidth >= 1100;
+final pages = IndexedStack(
 index: _page,
 children: const [_IncomeScreen(), ExpensesScreen(), SalariesScreen()],
+);
+return Scaffold(
+body: side
+? Stack(children: [
+pages,
+Positioned(
+left: 16,
+top: MediaQuery.of(context).padding.top + kToolbarHeight + 12,
+width: ((box.maxWidth - 720) / 2 - 32).clamp(150.0, 220.0),
+child: _FinanceTabBar(
+vertical: true,
+selected: _page,
+onChanged: (v) => setState(() => _page = v),
 ),
-bottomNavigationBar: NavigationBar(
-selectedIndex: _page,
-onDestinationSelected: (v) => setState(() => _page = v),
-destinations: const [
-NavigationDestination(
-icon: Icon(Icons.trending_up), label: 'Income'),
-NavigationDestination(
-icon: Icon(Icons.trending_down), label: 'Expenses'),
-NavigationDestination(
-icon: Icon(Icons.badge_outlined), label: 'Salaries'),
-],
+),
+])
+    : pages,
+bottomNavigationBar: side
+? null
+    : _FinanceTabBar(
+selected: _page,
+onChanged: (v) => setState(() => _page = v),
 ),
 );
+});
+}
+
+/// The three Finance buttons (Income / Expenses / Salaries): big coloured
+/// buttons, the open page is filled with its colour.
+class _FinanceTabBar extends StatelessWidget {
+final int selected;
+final ValueChanged<int> onChanged;
+final bool vertical; // true = column in the side area
+const _FinanceTabBar(
+{required this.selected, required this.onChanged, this.vertical = false});
+
+static const _items = <(IconData, String, Color)>[
+(Icons.trending_up, 'Income', Color(0xFF2E7D32)),
+(Icons.trending_down, 'Expenses', Color(0xFFC62828)),
+(Icons.badge, 'Salaries', Color(0xFF1565C0)),
+];
+
+Widget _tab(int i) {
+final (icon, label, color) = _items[i];
+final on = i == selected;
+final radius = BorderRadius.circular(14);
+return Material(
+color: on ? color : color.withAlpha(24),
+borderRadius: radius,
+child: InkWell(
+borderRadius: radius,
+onTap: () => onChanged(i),
+child: Container(
+height: vertical ? 58 : 54,
+alignment: vertical ? Alignment.centerLeft : Alignment.center,
+padding: EdgeInsets.symmetric(horizontal: vertical ? 14 : 6),
+decoration: BoxDecoration(
+borderRadius: radius,
+border: Border.all(color: color, width: on ? 0 : 1.4),
+),
+child: FittedBox(
+fit: BoxFit.scaleDown,
+alignment: Alignment.centerLeft,
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+Icon(icon, size: 26, color: on ? Colors.white : color),
+const SizedBox(width: 8),
+Text(label,
+style: TextStyle(
+fontSize: 16,
+fontWeight: FontWeight.w800,
+color: on ? Colors.white : color)),
+]),
+),
+),
+),
+);
+}
+
+@override
+Widget build(BuildContext context) {
+if (vertical) {
+return Material(
+elevation: 3,
+color: Theme.of(context).colorScheme.surface,
+borderRadius: BorderRadius.circular(18),
+child: Padding(
+padding: const EdgeInsets.all(10),
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+for (var i = 0; i < _items.length; i++) ...[
+if (i > 0) const SizedBox(height: 10),
+SizedBox(width: double.infinity, child: _tab(i)),
+],
+]),
+),
+);
+}
+return Material(
+elevation: 10,
+color: Theme.of(context).colorScheme.surface,
+child: SafeArea(
+top: false,
+child: Padding(
+padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+child: Row(children: [
+for (var i = 0; i < _items.length; i++) ...[
+if (i > 0) const SizedBox(width: 8),
+Expanded(child: _tab(i)),
+],
+]),
+),
+),
+);
+}
 }
 
 /// Money given to a teacher / staff member: linked to the person and to the
@@ -38923,6 +39025,11 @@ final _col = FirebaseFirestore.instance.yearCol('expenses');
 final _payCol = FirebaseFirestore.instance.yearCol('payments');
 DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
 String _category = ''; // '' = every category
+// ---- print / download (what is on the screen, as a PDF) ----
+bool _busy = false;
+List<_Exp> _printRows = []; // expenses shown (after the category filter)
+double _printMonthTotal = 0; // expenses of the month, every category
+double _printIncome = 0;
 late Stream<List<_Exp>> _expStream = _watchExp();
 late Stream<double> _incomeStream = _watchIncome();
 List<TeacherInfo> _teachers = const [];
@@ -39026,6 +39133,168 @@ messenger.showSnackBar(SnackBar(content: Text('Could not delete: $err')));
 }
 }
 
+Future<Uint8List> _buildPdf() async {
+String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
+bool left(String h) =>
+h == 'Title' || h == 'Category' || h == 'Staff' || h == 'Note';
+final rows = _printRows;
+final tShown = rows.fold<double>(0, (a, r) => a + r.amount);
+final bal = _printIncome - _printMonthTotal;
+
+pw.Widget cell(String t,
+{bool head = false, bool isLeft = false, bool bold = false}) =>
+pw.Padding(
+padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+child: pw.Text(c(t),
+textAlign: isLeft ? pw.TextAlign.left : pw.TextAlign.center,
+style: pw.TextStyle(
+fontSize: 9.5,
+fontWeight: head || bold
+? pw.FontWeight.bold
+    : pw.FontWeight.normal)),
+);
+
+pw.Widget table(List<String> head, List<List<String>> body,
+List<int> weights,
+{List<String>? total}) =>
+pw.Table(
+border: pw.TableBorder.all(width: 0.5),
+columnWidths: {
+for (var i = 0; i < weights.length; i++)
+i: pw.FlexColumnWidth(weights[i].toDouble()),
+},
+children: [
+pw.TableRow(
+decoration: const pw.BoxDecoration(color: PdfColors.grey300),
+children: [
+for (final h in head) cell(h, head: true, isLeft: left(h)),
+],
+),
+for (final r in body)
+pw.TableRow(children: [
+for (var j = 0; j < r.length; j++)
+cell(r[j], isLeft: left(head[j])),
+]),
+if (total != null)
+pw.TableRow(
+decoration: const pw.BoxDecoration(color: PdfColors.grey200),
+children: [
+for (var j = 0; j < total.length; j++)
+cell(total[j], bold: true, isLeft: left(head[j])),
+],
+),
+],
+);
+
+final head = [
+'#', 'Date', 'Title', 'Category', 'Staff', 'Method', 'Note', 'Amount'
+];
+final body = [
+for (var i = 0; i < rows.length; i++)
+[
+'${i + 1}',
+rows[i].date,
+rows[i].title,
+rows[i].category,
+[
+if (rows[i].staffName.isNotEmpty) rows[i].staffName,
+if (rows[i].forMonth.isNotEmpty)
+'for ${_monthName(rows[i].forMonth)}',
+].join(' '),
+rows[i].method,
+rows[i].note,
+_money(rows[i].amount),
+],
+];
+
+final doc = pw.Document();
+final logoImg = pdfLogoImage(LogoPlace.sections);
+doc.addPage(pw.MultiPage(
+maxPages: 100000,
+pageTheme: pdfPageTheme(const pw.EdgeInsets.all(36),
+background: pdfWatermark(LogoPlace.sections)),
+footer: (ctx) => pw.Align(
+alignment: pw.Alignment.centerRight,
+child: pw.Text('Page ${ctx.pageNumber} of ${ctx.pagesCount}',
+style: const pw.TextStyle(fontSize: 8)),
+),
+build: (ctx) => [
+if (logoImg != null) pdfLogoBlock(logoImg),
+pw.Text('EXPENSES',
+style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+pw.Text(_monthLabel,
+style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 2),
+pw.Text(
+'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
+style: const pw.TextStyle(fontSize: 9)),
+pw.SizedBox(height: 14),
+pw.Text('Summary',
+style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+table(
+['Income', 'Expenses', 'Balance'],
+[
+[_money(_printIncome), _money(_printMonthTotal), _money(bal)]
+],
+const [1, 1, 1],
+),
+pw.SizedBox(height: 14),
+pw.Text(
+_category.isEmpty
+? 'Expenses (${rows.length})'
+    : 'Expenses - $_category (${rows.length})',
+style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+if (rows.isEmpty)
+pw.Text('No expenses recorded for this month.',
+style: const pw.TextStyle(fontSize: 10))
+else
+table(
+head,
+body,
+const [1, 3, 5, 3, 4, 3, 5, 3],
+total: ['', '', 'TOTAL', '', '', '', '', _money(tShown)],
+),
+],
+));
+return doc.save();
+}
+
+Future<void> _export(bool print) async {
+final messenger = ScaffoldMessenger.of(context);
+if (_printRows.isEmpty) {
+messenger.showSnackBar(
+const SnackBar(content: Text('There are no expenses to export.')));
+return;
+}
+setState(() => _busy = true);
+try {
+final name = _category.isEmpty
+? 'Expenses-${DateFormat('yyyy-MM').format(_month)}'
+    : 'Expenses-${DateFormat('yyyy-MM').format(_month)}-${SchoolService.subjectKey(_category)}';
+final bytes = await _buildPdf();
+if (print) {
+if (mounted) setState(() => _busy = false);
+await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
+} else {
+final path =
+await _downloadInBrowser(bytes, '$name.pdf', 'application/pdf');
+messenger.showSnackBar(SnackBar(
+duration: const Duration(seconds: 6),
+content: Text(path == null && !kIsWeb
+? 'Download cancelled (nothing was saved).'
+    : 'PDF saved${path == null ? ' - check your Downloads folder' : '\nSaved to: $path'}')));
+}
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+} finally {
+if (mounted) setState(() => _busy = false);
+}
+}
+
 Widget _stat(String label, String value, Color color) => Expanded(
 child: Column(children: [
 Text(value,
@@ -39038,7 +39307,37 @@ Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
 
 @override
 Widget build(BuildContext context) => Scaffold(
-appBar: AppBar(title: const Text('Expenses')),
+appBar: AppBar(
+title: const Text('Expenses'),
+actions: [
+if (_busy)
+const Padding(
+padding: EdgeInsets.symmetric(horizontal: 14),
+child: Center(
+child: SizedBox(
+width: 20,
+height: 20,
+child: CircularProgressIndicator(strokeWidth: 2)),
+),
+)
+else ...[
+_BarAction(
+label: 'Print',
+tooltip: 'Print expenses',
+icon: Icons.print,
+color: const Color(0xFF546E7A),
+onTap: () => _export(true),
+),
+_BarAction(
+label: 'PDF',
+tooltip: 'Save as PDF',
+icon: Icons.picture_as_pdf,
+color: const Color(0xFFC62828),
+onTap: () => _export(false),
+),
+],
+],
+),
 floatingActionButton: FloatingActionButton.extended(
 onPressed: () => _edit(),
 icon: const Icon(Icons.add),
@@ -39070,6 +39369,9 @@ byCat[e.category] = (byCat[e.category] ?? 0) + e.amount;
 final shown = _category.isEmpty
 ? all
     : [for (final e in all) if (e.category == _category) e];
+// keep what is on screen for the print / PDF
+_printRows = shown;
+_printMonthTotal = total;
 return ListView(
 padding: const EdgeInsets.fromLTRB(12, 8, 12, 90),
 children: [
@@ -39099,6 +39401,7 @@ child: StreamBuilder<double>(
 stream: _incomeStream,
 builder: (context, inc) {
 final income = inc.data ?? 0.0;
+_printIncome = income;
 final bal = income - total;
 return Row(children: [
 _stat('Income', _money(income), kGreen),
@@ -39430,6 +39733,15 @@ const SalariesScreen({super.key});
 State<SalariesScreen> createState() => _SalariesScreenState();
 }
 
+typedef _SalRow = ({
+String id,
+String name,
+String role,
+double sal,
+double adv,
+double paid
+});
+
 class _SalariesScreenState extends State<SalariesScreen> {
 final _expCol = FirebaseFirestore.instance.yearCol('expenses');
 final _salaryDoc = FirebaseFirestore.instance.settingsDoc('salaries');
@@ -39526,8 +39838,7 @@ Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
 // ---- print / download (what is on the screen, as a PDF) ----
 bool _busy = false;
 // filled while the screen is built: name, role, salary, advances, paid
-List<({String name, String role, double sal, double adv, double paid})>
-_printRows = [];
+List<_SalRow> _printRows = [];
 
 static String _statusOf(double sal, double due) {
 if (sal <= 0) return 'Set salary';
@@ -39536,10 +39847,86 @@ if (due < -0.004) return 'Over by ${_money(-due)}';
 return 'Paid';
 }
 
-Future<Uint8List> _buildPdf() async {
+/// Asks which teachers / staff go into the print / PDF (one, several or
+/// all). Returns the chosen ids, or null when cancelled.
+Future<Set<String>?> _pickPeople() {
+final all = _printRows;
+final sel = <String>{for (final r in all) r.id};
+var q = '';
+return showDialog<Set<String>>(
+context: context,
+builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
+final shown = [
+for (final r in all)
+if (r.name.toLowerCase().contains(q.trim().toLowerCase())) r
+];
+return AlertDialog(
+title: const Text('Choose teachers / staff'),
+contentPadding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
+content: SizedBox(
+width: 380,
+height: 420,
+child: Column(children: [
+Padding(
+padding: const EdgeInsets.symmetric(horizontal: 12),
+child: TextField(
+decoration: const InputDecoration(
+prefixIcon: Icon(Icons.search),
+hintText: 'Search name',
+isDense: true),
+onChanged: (v) => setD(() => q = v),
+),
+),
+CheckboxListTile(
+value: sel.length == all.length,
+title: Text('All (${all.length})',
+style: const TextStyle(fontWeight: FontWeight.w700)),
+controlAffinity: ListTileControlAffinity.leading,
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.addAll([for (final r in all) r.id]);
+} else {
+sel.clear();
+}
+}),
+),
+const Divider(height: 1),
+Expanded(
+child: ListView(children: [
+for (final r in shown)
+CheckboxListTile(
+value: sel.contains(r.id),
+title: Text(r.name),
+subtitle: Text(r.role),
+controlAffinity: ListTileControlAffinity.leading,
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.add(r.id);
+} else {
+sel.remove(r.id);
+}
+}),
+),
+]),
+),
+]),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: sel.isEmpty ? null : () => Navigator.pop(ctx, sel),
+child: Text('Continue (${sel.length})')),
+],
+);
+}),
+);
+}
+
+Future<Uint8List> _buildPdf(List<_SalRow> rows) async {
 String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
 bool left(String h) => h == 'Name' || h == 'Role';
-final rows = _printRows;
 final tSal = rows.fold<double>(0, (a, r) => a + r.sal);
 final tAdv = rows.fold<double>(0, (a, r) => a + r.adv);
 final tPaid = rows.fold<double>(0, (a, r) => a + r.paid);
@@ -39642,7 +40029,10 @@ table(
 const [1, 1, 1, 1],
 ),
 pw.SizedBox(height: 14),
-pw.Text('Teachers and staff (${rows.length})',
+pw.Text(
+rows.length == _printRows.length
+? 'Teachers and staff (${rows.length})'
+    : 'Teachers and staff (${rows.length} of ${_printRows.length} selected)',
 style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 4),
 if (rows.isEmpty)
@@ -39676,10 +40066,15 @@ messenger.showSnackBar(
 const SnackBar(content: Text('There are no salaries to export.')));
 return;
 }
+final picked = await _pickPeople();
+if (picked == null || !mounted) return;
+final rows = [for (final r in _printRows) if (picked.contains(r.id)) r];
 setState(() => _busy = true);
 try {
-final name = 'Salaries-$_key';
-final bytes = await _buildPdf();
+final name = rows.length == _printRows.length
+? 'Salaries-$_key'
+    : 'Salaries-$_key-selected';
+final bytes = await _buildPdf(rows);
 if (print) {
 if (mounted) setState(() => _busy = false);
 await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
@@ -39791,6 +40186,7 @@ for (final t in people) paid[t.id] ?? 0.0
 _printRows = [
 for (final t in people)
 (
+id: t.id,
 name: t.name,
 role: t.role,
 sal: amounts[t.id] ?? 0.0,
@@ -39937,11 +40333,42 @@ final double paid, due;
 const _FinOwe(this.name, this.cls, this.phone, this.paid, this.due);
 }
 
+/// One student of the report with the fee state of the month.
+class _FinStu {
+final String name, cls, phone;
+final String status; // free | paid | partial | unpaid
+final bool discounted; // standing discount or a discount given this month
+final double fee, discount, paid, due;
+const _FinStu(this.name, this.cls, this.phone, this.status, this.discounted,
+this.fee, this.discount, this.paid, this.due);
+
+String get statusText {
+final base = status == 'free'
+? 'Free'
+    : status == 'paid'
+? 'Paid'
+    : status == 'partial'
+? 'Partial'
+    : 'Unpaid';
+return discounted && status != 'free' ? '$base (Discounted)' : base;
+}
+}
+
+/// Fee-state filters of the report (print / PDF): key and label.
+const _finStatuses = <(String, String)>[
+('free', 'Free'),
+('partial', 'Partial'),
+('discounted', 'Discounted'),
+('paid', 'Paid'),
+('unpaid', 'Unpaid'),
+];
+
 class _FinData {
 final List<SectionInfo> classes;
 final List<_FinClassRow> rows;
 final List<_FinOwe> owe;
-const _FinData(this.classes, this.rows, this.owe);
+final List<_FinStu> list; // every student of the chosen class(es)
+const _FinData(this.classes, this.rows, this.owe, [this.list = const []]);
 
 double _sum(double Function(_FinClassRow r) f) =>
 rows.fold<double>(0, (a, r) => a + f(r));
@@ -39975,6 +40402,19 @@ late DateTime _month = DateTime(widget.month.year, widget.month.month);
 String _classId = _allClasses;
 late Future<_FinData> _future = _load();
 bool _busy = false;
+// fee states to print / save. Empty = no filter (the normal report).
+final Set<String> _status = {};
+
+bool _finMatch(_FinStu s) =>
+_status.any((k) => k == 'discounted' ? s.discounted : s.status == k);
+
+List<_FinStu> _picked(_FinData d) =>
+[for (final s in d.list) if (_finMatch(s)) s];
+
+String get _statusLabel => [
+for (final e in _finStatuses)
+if (_status.contains(e.$1)) e.$2
+].join(', ');
 
 String get _key => DateFormat('yyyy-MM').format(_month);
 String get _label => DateFormat('MMMM yyyy').format(_month);
@@ -40008,6 +40448,7 @@ disc[p.studentId] = (disc[p.studentId] ?? 0) + p.discount;
 }
 final rows = <_FinClassRow>[];
 final owe = <_FinOwe>[];
+final list = <_FinStu>[];
 for (final sec in secs) {
 if (_classId != _allClasses && sec.id != _classId) continue;
 final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
@@ -40018,6 +40459,7 @@ var coll = 0.0, dsc = 0.0, due = 0.0, expd = 0.0;
 for (final s in mine) {
 if (s.feeFree) {
 freeN++; // free students are not charged
+list.add(_FinStu(s.name, sec.label, s.phoneText, 'free', false, 0, 0, 0, 0));
 continue;
 }
 final sfee = s.netFee(fee); // after the student's standing discount
@@ -40039,11 +40481,21 @@ paidN++;
 partialN++;
 }
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
+list.add(_FinStu(
+s.name,
+sec.label,
+s.phoneText,
+settled <= 0 ? 'unpaid' : (settled >= sfee ? 'paid' : 'partial'),
+s.feeDiscount > 0 || dd > 0,
+sfee,
+dd,
+c,
+owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
 expd, coll, dsc, due));
 }
-return _FinData(secs, rows, owe);
+return _FinData(secs, rows, owe, list);
 }
 
 void _setMonth(DateTime m) => setState(() {
@@ -40137,6 +40589,9 @@ pw.Text(c(_label),
 style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 2),
 pw.Text(c(_className(data)), style: const pw.TextStyle(fontSize: 10)),
+if (_status.isNotEmpty)
+pw.Text('Fee status: ${c(_statusLabel)}',
+style: const pw.TextStyle(fontSize: 10)),
 pw.Text(
 'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
 style: const pw.TextStyle(fontSize: 9)),
@@ -40175,6 +40630,28 @@ _money(r.due),
 const [2, 2, 2, 2, 2, 3, 3, 3],
 'No classes.',
 ),
+if (_status.isNotEmpty)
+...table(
+'Students - $_statusLabel (${_picked(data).length})',
+['#', 'Student', 'Class', 'Phone', 'Status', 'Fee', 'Discount', 'Paid', 'Due'],
+[
+for (var i = 0; i < _picked(data).length; i++)
+[
+'${i + 1}',
+_picked(data)[i].name,
+_picked(data)[i].cls,
+_picked(data)[i].phone,
+_picked(data)[i].statusText,
+_money(_picked(data)[i].fee),
+_money(_picked(data)[i].discount),
+_money(_picked(data)[i].paid),
+_money(_picked(data)[i].due),
+]
+],
+const [1, 5, 2, 3, 3, 2, 2, 2, 2],
+'No students with this fee status.',
+)
+else
 ...table(
 'Students who owe (${data.owe.length})',
 ['#', 'Student', 'Class', 'Phone', 'Paid', 'Due'],
@@ -40202,7 +40679,9 @@ final messenger = ScaffoldMessenger.of(context);
 setState(() => _busy = true);
 try {
 final data = await _future;
-final name = 'Finance-report-$_key';
+final name = _status.isEmpty
+? 'Finance-report-$_key'
+    : 'Finance-report-$_key-${_status.toList().join('-')}';
 final bytes = await _buildPdf(data);
 if (print) {
 if (mounted) setState(() => _busy = false);
@@ -40261,6 +40740,34 @@ _future = _load();
 });
 },
 ),
+const SizedBox(height: 10),
+const Text('Print / PDF: fee status of the students',
+style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+const SizedBox(height: 2),
+const Text('Tick one or more. Nothing ticked = the normal report.',
+style: TextStyle(fontSize: 11.5, color: Colors.black54)),
+const SizedBox(height: 6),
+Wrap(spacing: 6, runSpacing: 6, children: [
+for (final e in _finStatuses)
+FilterChip(
+label: Text(
+'${e.$2} ${data.list.where((x) => e.$1 == 'discounted' ? x.discounted : x.status == e.$1).length}'),
+selected: _status.contains(e.$1),
+onSelected: (v) => setState(() {
+if (v) {
+_status.add(e.$1);
+} else {
+_status.remove(e.$1);
+}
+}),
+),
+if (_status.isNotEmpty)
+ActionChip(
+avatar: const Icon(Icons.clear, size: 16),
+label: const Text('Clear'),
+onPressed: () => setState(_status.clear),
+),
+]),
 const SizedBox(height: 10),
 Card(
 margin: EdgeInsets.zero,
@@ -40334,6 +40841,44 @@ style: const TextStyle(fontSize: 11, color: kRed)),
 ),
 ),
 const SizedBox(height: 14),
+if (_status.isNotEmpty) ...[
+Text('Students - $_statusLabel (${_picked(data).length})',
+style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+const SizedBox(height: 4),
+if (_picked(data).isEmpty)
+const Padding(
+padding: EdgeInsets.all(16),
+child: Center(child: Text('No students with this fee status.')),
+)
+else
+for (var i = 0; i < _picked(data).length; i++)
+Card(
+margin: const EdgeInsets.symmetric(vertical: 3),
+child: ListTile(
+dense: true,
+leading: CircleAvatar(
+radius: 14,
+backgroundColor: kRed,
+child: Text('${i + 1}',
+style: const TextStyle(fontSize: 11, color: Colors.white)),
+),
+title: Text(_picked(data)[i].name,
+maxLines: 2, overflow: TextOverflow.ellipsis),
+subtitle: Text(
+'${_picked(data)[i].cls} · ${_picked(data)[i].statusText}'
+'${_picked(data)[i].phone.isEmpty ? '' : ' · ${_picked(data)[i].phone}'}'),
+trailing: Text(
+_picked(data)[i].status == 'free'
+? 'Free'
+    : _picked(data)[i].due > 0
+? 'Due ${_money(_picked(data)[i].due)}'
+    : _money(_picked(data)[i].paid),
+style: TextStyle(
+color: _picked(data)[i].due > 0 ? kRed : kGreen,
+fontWeight: FontWeight.w700)),
+),
+),
+] else ...[
 Text('Students who owe (${data.owe.length})',
 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
 const SizedBox(height: 4),
@@ -40363,6 +40908,7 @@ style: const TextStyle(
 color: kRed, fontWeight: FontWeight.w700)),
 ),
 ),
+],
 ],
 );
 }
