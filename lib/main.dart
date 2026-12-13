@@ -26449,6 +26449,8 @@ _service.watchAllStudents();
 String _form = 'All';
 String _classKey = ''; // e.g. "1B" (all sections of the class), '' = every class
 bool _showList = false; // false = totals page, true = list of students
+bool _fNoPhone = false; // list filter: only students without a phone
+bool _fNoEmis = false; // list filter: only students without an EMIS ID
 bool _busy = false;
 
 @override
@@ -27355,10 +27357,16 @@ s.phoneText.isEmpty;
 /// number: one page / sheet for each class, with an empty column to write
 /// the number in. [scope] says what was listed ("All classes", "Class 2C").
 Widget _noPhoneReport(List<StudentInfo> students,
-Map<String, SectionInfo> secById, String scope) {
+Map<String, SectionInfo> secById, String scope,
+{String kind = 'both'}) {
+// kind: 'phone' = only without phone, 'emis' = only without EMIS ID
 final list = [
 for (final s in students)
-if ((_lacksPhone(s, secById) || s.emisId.trim().isEmpty) &&
+if ((kind == 'phone'
+? _lacksPhone(s, secById)
+    : kind == 'emis'
+? s.emisId.trim().isEmpty
+    : (_lacksPhone(s, secById) || s.emisId.trim().isEmpty)) &&
 secById.containsKey(s.sectionId))
 s
 ]..sort((a, b) {
@@ -27414,14 +27422,19 @@ notes: [
 ];
 }
 
+final what = kind == 'phone'
+? 'a phone number'
+    : kind == 'emis'
+? 'an EMIS ID'
+    : 'a phone number or EMIS ID';
 final period =
-'Students without a phone number or EMIS ID   |   $scope   |   ${list.length} in total'
+'Students without $what   |   $scope   |   ${list.length} in total'
 '   |   Date: ${DateFormat('d MMM yyyy').format(DateTime.now())}';
-const title = 'STUDENTS WITHOUT PHONE NUMBER OR EMIS ID';
+final title = 'STUDENTS WITHOUT ${what.toUpperCase()}';
 return _ReportMenuButton(
 label: 'Download / print',
 fileName: () => _safeFile(
-'Students-without-phone-or-EMIS-${scope.replaceAll(' ', '-')}'),
+'Students-without-${kind == 'phone' ? 'phone' : kind == 'emis' ? 'EMIS' : 'phone-or-EMIS'}-${scope.replaceAll(' ', '-')}'),
 build: () async =>
 DailyAttendanceReport.pdf(tables(), period, title: title),
 buildXlsx: () async =>
@@ -27875,14 +27888,38 @@ void open(String form, String classKey) => setState(() {
 _showList = true;
 _form = form;
 _classKey = classKey;
+_fNoPhone = false;
+_fNoEmis = false;
 });
 
-Widget stat(IconData icon, String text) =>
-Row(mainAxisSize: MainAxisSize.min, children: [
+// tap "N without phone" / "N without EMIS ID": the list of those students
+void openFiltered({bool phone = false, bool emis = false}) => setState(() {
+_showList = true;
+_form = 'All';
+_classKey = '';
+_fNoPhone = phone;
+_fNoEmis = emis;
+});
+
+Widget stat(IconData icon, String text, {VoidCallback? onTap}) {
+final row = Row(mainAxisSize: MainAxisSize.min, children: [
 Icon(icon, size: 18, color: cs.primary),
 const SizedBox(width: 6),
-Text(text, style: const TextStyle(fontSize: 14)),
+Text(text,
+style: TextStyle(
+fontSize: 14,
+decoration: onTap == null ? null : TextDecoration.underline)),
 ]);
+return onTap == null
+? row
+    : InkWell(
+onTap: onTap,
+borderRadius: BorderRadius.circular(6),
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 2),
+child: row),
+);
+}
 
 return LayoutBuilder(builder: (context, box) {
 final cardW = box.maxWidth < 372 ? box.maxWidth - 32 : 340.0;
@@ -27913,9 +27950,11 @@ child: Wrap(spacing: 16, runSpacing: 6, children: [
 stat(Icons.school_outlined, '${classCount.length} Classes'),
 stat(Icons.people_alt_outlined, '${visible.length} Students'),
 if (noPhone > 0)
-stat(Icons.phone_disabled_outlined, '$noPhone without phone'),
+stat(Icons.phone_disabled_outlined, '$noPhone without phone',
+onTap: () => openFiltered(phone: true)),
 if (noEmis > 0)
-stat(Icons.badge_outlined, '$noEmis without EMIS ID'),
+stat(Icons.badge_outlined, '$noEmis without EMIS ID',
+onTap: () => openFiltered(emis: true)),
 if (noPhone > 0 || noEmis > 0)
 _noPhoneReport(visible, secById, 'All classes'),
 ]),
@@ -28029,7 +28068,7 @@ final filterTitle = classKey.isNotEmpty
 ? 'Class $classKey'
     : (form != 'All' ? form : 'All students');
 
-final shown = [
+final shownBase = [
 for (final s in visible)
 if ((form == 'All' || secById[s.sectionId]!.form == form) &&
 (classKey.isEmpty ||
@@ -28051,6 +28090,14 @@ return c != 0
 ? c
     : a.name.toLowerCase().compareTo(b.name.toLowerCase());
 });
+
+// the "without phone" / "without EMIS ID" filters of the list
+final shown = [
+for (final s in shownBase)
+if ((!_fNoPhone || _lacksPhone(s, secById)) &&
+(!_fNoEmis || s.emisId.trim().isEmpty))
+s,
+];
 
 final presetMatches = classKey.isEmpty
 ? <SectionInfo>[]
@@ -28107,6 +28154,29 @@ fontSize: 14, fontWeight: FontWeight.w700)),
 ),
 if (listMode)
 Padding(
+padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Wrap(spacing: 8, runSpacing: 4, children: [
+FilterChip(
+avatar: const Icon(Icons.phone_disabled_outlined, size: 16),
+label: Text(
+'Without phone ${shownBase.where((x) => _lacksPhone(x, secById)).length}'),
+selected: _fNoPhone,
+onSelected: (v) => setState(() => _fNoPhone = v),
+),
+FilterChip(
+avatar: const Icon(Icons.badge_outlined, size: 16),
+label: Text(
+'Without EMIS ID ${shownBase.where((x) => x.emisId.trim().isEmpty).length}'),
+selected: _fNoEmis,
+onSelected: (v) => setState(() => _fNoEmis = v),
+),
+]),
+),
+),
+if (listMode)
+Padding(
 padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
 child: Align(
 alignment: Alignment.centerLeft,
@@ -28130,7 +28200,12 @@ Padding(
 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
 child: Align(
 alignment: Alignment.centerLeft,
-child: _noPhoneReport(shown, secById, filterTitle),
+child: _noPhoneReport(shown, secById, filterTitle,
+kind: _fNoPhone && !_fNoEmis
+? 'phone'
+    : _fNoEmis && !_fNoPhone
+? 'emis'
+    : 'both'),
 ),
 ),
 Expanded(
