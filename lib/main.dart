@@ -23521,6 +23521,23 @@ class SchoolService {
     }
     // Student IDs already saved: doc id -> (id, was it generated?)
     final stuData = {for (final d in stuSnap.docs) d.id: d.data()};
+    // EVERY saved copy of a student: 'form|SECTION|name' -> student ids. The
+    // same class can exist twice (two section records) and the same student
+    // can be saved twice; all copies must get the data of the file.
+    String nameKey(String n) =>
+        n.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    final copiesOf = <String, List<String>>{};
+    for (final d in stuSnap.docs) {
+      final m = d.data();
+      final meta = secMeta['${m['sectionId']}'];
+      if (meta == null) continue;
+      copiesOf
+          .putIfAbsent(
+          '${meta.form}|${meta.name.trim().toUpperCase()}|'
+              '${nameKey('${m['name'] ?? ''}')}',
+              () => <String>[])
+          .add(d.id);
+    }
     final handled = <String>{}; // students already updated by an earlier row
     var idsSet = 0, idsGenerated = 0, idConflicts = 0;
     var phonesReplaced = 0, namesFixed = 0, unchanged = 0, loginKept = 0;
@@ -23835,6 +23852,23 @@ class SchoolService {
       final key = '$form|$section';
       if (parsed.name.isNotEmpty && phonesOfRow(row).isNotEmpty) {
         rowsWithPhone++;
+      }
+      // Already saved (maybe more than once): update EVERY copy
+      if (name.isNotEmpty) {
+        final copies =
+        copiesOf['$form|${section.trim().toUpperCase()}|${nameKey(name)}'];
+        if (copies != null && copies.isNotEmpty) {
+          var any = false;
+          for (final id in copies) {
+            if (handled.add(id)) {
+              any = true;
+              syncExisting(id, name, phonesOfRow(row), row,
+                  SectionInfo.code(form, section));
+            }
+          }
+          if (!any) skipped++;
+          continue;
+        }
       }
       // The file says 1A but the class was divided into sections (1A-A,
       // 1A-B...): the student is already there. Do not add a second copy;
