@@ -10792,6 +10792,76 @@ class ExamLayoutService {
     return out;
   }
 
+  /// FIXES the students that are in two (or more) DIFFERENT sections of one
+  /// class (1A-A and 1A-B) in the sections on screen, i.e. the active exam.
+  /// One copy of every person is kept: the one with a login, then a real
+  /// student number, then a phone (otherwise the oldest id). The other
+  /// copies are first saved in the collection "deletedStudents" (a backup,
+  /// with the exam name) and then deleted. The layout of the exam is saved
+  /// again afterwards. Returns how many extra copies were removed.
+  static Future<int> fixSectionDuplicates() async {
+    final exam = appSettings.value.currentExam;
+    final secs = await _step('reading collection \"sections\"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection \"students\"',
+            () => _db.yearCol('students').get());
+    final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
+
+    // class + person -> every record of that person in a divided section
+    final groups = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+    for (final x in stu.docs) {
+      final c = info['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || !c.isSub) continue; // only divided sections
+      final k = _personKey('${x.data()['name'] ?? ''}');
+      if (k.isEmpty) continue;
+      groups.putIfAbsent('${c.form}|${c.classKey}|$k', () => []).add(x);
+    }
+
+    int score(QueryDocumentSnapshot<Map<String, dynamic>> x) {
+      final m = x.data();
+      var v = 0;
+      if ('${m['accountUid'] ?? ''}'.isNotEmpty) v += 4;
+      if ('${m['studentNo'] ?? ''}'.isNotEmpty && m['studentNoAuto'] != true) {
+        v += 2;
+      }
+      if ('${m['phone'] ?? ''}'.isNotEmpty) v += 1;
+      return v;
+    }
+
+    final extra = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+    for (final g in groups.values) {
+      if (g.length < 2) continue;
+      // same rule as the list on screen: different sections only
+      final ids = {for (final x in g) '${x.data()['sectionId'] ?? ''}'};
+      if (ids.length < 2) continue;
+      g.sort((a, b) {
+        final c = score(b).compareTo(score(a));
+        return c != 0 ? c : a.id.compareTo(b.id);
+      });
+      extra.addAll(g.skip(1));
+    }
+    if (extra.isEmpty) return 0;
+
+    for (var i = 0; i < extra.length; i += 200) {
+      final b = _db.batch();
+      for (final x in extra.skip(i).take(200)) {
+        b.set(_db.yearCol('deletedStudents').doc(x.id), {
+          ...x.data(),
+          'deletedReason': 'duplicate-section',
+          'deletedExam': exam,
+          'deletedAt': FieldValue.serverTimestamp(),
+        });
+        b.delete(x.reference);
+      }
+      await _step('removing duplicate students', () => b.commit());
+    }
+    // keep the saved layout of this exam in step with what is on screen
+    try {
+      await save(exam);
+    } catch (_) {}
+    return extra.length;
+  }
+
   /// Finds students that sit TWICE in the same whole class (same form +
   /// class + name). Returns the records that are the extra copies (the copy
   /// with a login / a real student number is the one that is kept). With
@@ -14061,6 +14131,201 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
   }
 }
 
+
+/// Makes the content of a Firestore record safe for JSON (dates become text).
+Object? _backupJson(Object? v) {
+  if (v is Timestamp) return v.toDate().toUtc().toIso8601String();
+  if (v is DateTime) return v.toUtc().toIso8601String();
+  if (v is GeoPoint) return {'lat': v.latitude, 'lng': v.longitude};
+  if (v is DocumentReference) return v.path;
+  if (v is Map) {
+    return {for (final e in v.entries) '${e.key}': _backupJson(e.value)};
+  }
+  if (v is Iterable) return [for (final x in v) _backupJson(x)];
+  if (v == null || v is num || v is bool || v is String) return v;
+  return '$v';
+}
+
+/// The records of [col] that were added or changed since [cutoff] (they have
+/// a createdAt or an updatedAt that is newer). Two single-field queries, so
+/// no composite index is needed.
+Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> _recentRecords(
+    Query<Map<String, dynamic>> col, DateTime cutoff) async {
+  final byId = <String, QueryDocumentSnapshot<Map<String, dynamic>>>{};
+  var ok = 0;
+  Object? error;
+  for (final f in const ['createdAt', 'updatedAt']) {
+    try {
+      final q = await col
+          .where(f, isGreaterThanOrEqualTo: Timestamp.fromDate(cutoff))
+          .get();
+      for (final d in q.docs) {
+        byId[d.id] = d;
+      }
+      ok++;
+    } catch (e) {
+      error = e;
+    }
+  }
+  if (ok == 0 && error != null) throw error;
+  return byId.values.toList();
+}
+
+/// Backup of what was added or changed in the last [hours] hours: one JSON
+/// file per chosen part (students, results, teachers, users) inside a ZIP.
+/// Nothing is changed or deleted. Returns the ZIP and how many records each
+/// part holds.
+Future<({Uint8List bytes, Map<String, int> counts})> buildRecentBackup({
+  required Set<String> parts,
+  int hours = 24,
+}) async {
+  final db = FirebaseFirestore.instance;
+  final now = DateTime.now();
+  final cutoff = now.subtract(Duration(hours: hours));
+  final out = zip.Archive();
+  final counts = <String, int>{};
+  const enc = JsonEncoder.withIndent('  ');
+
+  Future<void> add(String part, Query<Map<String, dynamic>> col,
+      {bool Function(Map<String, dynamic>)? keep}) async {
+    if (!parts.contains(part)) return;
+    var docs = await _recentRecords(col, cutoff);
+    if (keep != null) docs = [for (final d in docs) if (keep(d.data())) d];
+    docs.sort((a, b) => a.id.compareTo(b.id));
+    final data = utf8.encode(enc.convert([
+      for (final d in docs) {'id': d.id, 'data': _backupJson(d.data())}
+    ]));
+    out.addFile(zip.ArchiveFile('$part.json', data.length, data));
+    counts[part] = docs.length;
+  }
+
+  await add('students', db.yearCol('students'));
+  await add('results', db.yearCol('results'));
+  await add('teachers', db.teachersCol);
+  // users belong to every school: keep the ones of the school that is open
+  final branch = activeBranch.value;
+  await add('users', db.collection('users'),
+      keep: (m) => '${m['branch'] ?? ''}' == branch);
+
+  final info = utf8.encode(enc.convert({
+    'createdAt': now.toUtc().toIso8601String(),
+    'hours': hours,
+    'from': cutoff.toUtc().toIso8601String(),
+    'year': shownYear,
+    'branch': branch,
+    'counts': counts,
+    'note': 'Records added or changed in the period. Nothing was deleted.',
+  }));
+  out.addFile(zip.ArchiveFile('backup-info.json', info.length, info));
+  final bytes = zip.ZipEncoder().encode(out);
+  return (bytes: Uint8List.fromList(bytes!), counts: counts);
+}
+
+/// Settings > Activity log > Backup: saves a copy of the records added or
+/// changed in the last 24 hours (students, results, teachers, users).
+class _BackupCard extends StatefulWidget {
+  const _BackupCard();
+
+  @override
+  State<_BackupCard> createState() => _BackupCardState();
+}
+
+class _BackupCardState extends State<_BackupCard> {
+  static const _parts = [
+    ('students', 'Students', Icons.school_outlined),
+    ('results', 'Results', Icons.emoji_events_outlined),
+    ('teachers', 'Teachers', Icons.badge_outlined),
+    ('users', 'Users', Icons.manage_accounts_outlined),
+  ];
+  final Set<String> _chosen = {'students', 'results', 'teachers', 'users'};
+  bool _busy = false;
+  String _last = '';
+
+  Future<void> _run() async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    try {
+      final r = await buildRecentBackup(parts: {..._chosen});
+      final stamp = DateFormat('yyyy-MM-dd_HHmm').format(DateTime.now());
+      final path = await _downloadInBrowser(
+          r.bytes, 'Backup-24h-$stamp.zip', 'application/zip');
+      final text = [
+        for (final p in _parts)
+          if (r.counts.containsKey(p.$1))
+            '${r.counts[p.$1]} ${p.$2.toLowerCase()}'
+      ].join(', ');
+      if (mounted) setState(() => _last = text);
+      messenger.showSnackBar(SnackBar(
+          duration: const Duration(seconds: 8),
+          content: Text(path == null && !kIsWeb
+              ? 'Backup cancelled (nothing was saved).'
+              : 'Backup saved: $text'
+              '${path == null ? ' - check your browser Downloads folder' : '\nSaved to: $path'}')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Backup failed: '
+              '${'$e'.replaceFirst('Exception: ', '')}')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!isSchoolAdmin) return const SizedBox.shrink();
+    return Card(
+      elevation: 0,
+      color: Colors.white,
+      shape: _kSettingsCardShape,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Backup',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 4),
+            const Text(
+                'Saves a copy of everything added or changed in the last 24 '
+                    'hours. Choose what to include. Nothing is changed or deleted.',
+                style: TextStyle(fontSize: 12, color: Colors.black54)),
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final p in _parts)
+                FilterChip(
+                  avatar: Icon(p.$3, size: 18),
+                  label: Text(p.$2),
+                  selected: _chosen.contains(p.$1),
+                  onSelected: _busy
+                      ? null
+                      : (on) => setState(
+                          () => on ? _chosen.add(p.$1) : _chosen.remove(p.$1)),
+                ),
+            ]),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _busy || _chosen.isEmpty ? null : _run,
+              icon: _busy
+                  ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.download, size: 18),
+              label: Text(
+                  _busy ? 'Making the backup...' : 'Back up last 24 hours'),
+            ),
+            if (_last.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text('Last backup: $_last',
+                  style: const TextStyle(fontSize: 12, color: Colors.black54)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Lets the signed-in person (teacher, student, administrator) change their
 /// own password: the current password is asked first.
@@ -21409,6 +21674,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ('Activity log', <Widget>[
           const _ActivityLogCard(),
           const _ActivityLogCard(students: true),
+          const _BackupCard(),
         ]),
       ];
     }
@@ -21724,8 +21990,6 @@ class ImportPreview {
   // rows that could not be read as a student (class not recognised ...)
   final int unreadable;
   final List<String> samples;
-  final int rowsWithPhone;
-  final String phoneColumn;
   const ImportPreview({
     required this.newStudents,
     required this.changed,
@@ -21735,8 +21999,6 @@ class ImportPreview {
     required this.noPhone,
     this.unreadable = 0,
     this.samples = const [],
-    this.rowsWithPhone = 0,
-    this.phoneColumn = '',
   });
   bool get isEmpty =>
       newStudents.isEmpty && changed.isEmpty && newSections.isEmpty;
@@ -21772,10 +22034,7 @@ Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
         title: const Text('Nothing to update'),
         content: Text('Every student in the file is already saved with the '
             'same information${p.unchanged > 0 ? ' (${p.unchanged} students)' : ''}. '
-            'Nothing was changed.\n\n'
-            'Phone numbers read from the file: ${p.rowsWithPhone} rows '
-            '(phone column: ${p.phoneColumn.isEmpty ? '-' : p.phoneColumn}).'
-            '${p.rowsWithPhone == 0 ? '\nNo phone number was found in the file. Check that the numbers are in the Phone column of the FIRST sheet, and that the file was saved.' : '\nThese numbers are already saved for the same students.'}'),
+            'Nothing was changed.'),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
@@ -22092,20 +22351,8 @@ const kStudentEmailDomain = 'students.school.app';
 /// Digits only (spaces, +, -, brackets removed). Null when it is not a phone
 /// number (fewer than 6 or more than 15 digits, or it contains letters).
 String? phoneDigits(String raw) {
-  var t = raw.trim();
-  if (t.isEmpty) return null;
-  // Excel can show a long number as 2.52634123456E+11
-  final sci = RegExp(r'^(\d+(?:\.\d+)?)[eE]\+?(\d+)$').firstMatch(t);
-  if (sci != null) {
-    final v = double.tryParse(t);
-    if (v != null) t = v.toStringAsFixed(0);
-  } else if (RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(t)) {
-    // "Tel: 0634123456" or "0634123456 (father)": keep the digits only when
-    // there is ONE clear run of digits (spaces / dashes inside are fine)
-    final runs = RegExp(r'\+?\d[\d\s\-().]{4,}\d').allMatches(t).toList();
-    if (runs.length != 1) return null;
-    t = runs.first[0]!;
-  }
+  final t = raw.trim();
+  if (t.isEmpty || RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(t)) return null;
   final d = t.replaceFirst(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'\D'), '');
   return d.length >= 6 && d.length <= 15 ? d : null;
 }
@@ -23488,32 +23735,17 @@ class SchoolService {
       final m = d.data();
       final nm = '${m['name'] ?? ''}'.toLowerCase();
       existing.add('${m['sectionId']}|$nm');
-      // the same name saved twice: keep the copy WITHOUT a phone so the
-      // number from the file goes to the one that is shown as "No phone"
-      final prevDoc = existingDocs['${m['sectionId']}|$nm'];
-      if (prevDoc == null || prevDoc.hasPhone) {
-        existingDocs['${m['sectionId']}|$nm'] = (
-        id: d.id,
-        hasPhone: '${m['phone'] ?? ''}'.isNotEmpty ||
-            _phoneList(m['phones'], null).isNotEmpty
-        );
-      }
+      existingDocs['${m['sectionId']}|$nm'] =
+      (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty);
       final meta = secMeta['${m['sectionId']}'];
       if (meta != null && meta.name.contains('-')) {
         classPeople.putIfAbsent(
             '${meta.form}|${meta.name.split('-').first.toUpperCase()}|'
                 '${_personKey('${m['name'] ?? ''}')}',
                 () => secLabel['${m['sectionId']}'] ?? '');
-        final ckey =
-            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm';
-        final prevC = classStudents[ckey];
-        if (prevC == null || prevC.hasPhone) {
-          classStudents[ckey] = (
-          id: d.id,
-          hasPhone: '${m['phone'] ?? ''}'.isNotEmpty ||
-              _phoneList(m['phones'], null).isNotEmpty
-          );
-        }
+        classStudents.putIfAbsent(
+            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm',
+                () => (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty));
       }
       nameClasses
           .putIfAbsent(nm, () => <String>{})
@@ -23521,23 +23753,6 @@ class SchoolService {
     }
     // Student IDs already saved: doc id -> (id, was it generated?)
     final stuData = {for (final d in stuSnap.docs) d.id: d.data()};
-    // EVERY saved copy of a student: 'form|SECTION|name' -> student ids. The
-    // same class can exist twice (two section records) and the same student
-    // can be saved twice; all copies must get the data of the file.
-    String nameKey(String n) =>
-        n.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
-    final copiesOf = <String, List<String>>{};
-    for (final d in stuSnap.docs) {
-      final m = d.data();
-      final meta = secMeta['${m['sectionId']}'];
-      if (meta == null) continue;
-      copiesOf
-          .putIfAbsent(
-          '${meta.form}|${meta.name.trim().toUpperCase()}|'
-              '${nameKey('${m['name'] ?? ''}')}',
-              () => <String>[])
-          .add(d.id);
-    }
     final handled = <String>{}; // students already updated by an earlier row
     var idsSet = 0, idsGenerated = 0, idConflicts = 0;
     var phonesReplaced = 0, namesFixed = 0, unchanged = 0, loginKept = 0;
@@ -23758,7 +23973,6 @@ class SchoolService {
     final pvChanged = <({String name, String cls, List<String> changes})>[];
     final pvSections = <String>[];
     var detailsUpdated = 0;
-    var rowsWithPhone = 0; // rows of the file where a phone number was read
     var unreadable = 0;
     final unreadableSamples = <String>[];
 
@@ -23850,26 +24064,6 @@ class SchoolService {
       final section = parsed.section;
       final name = parsed.name;
       final key = '$form|$section';
-      if (parsed.name.isNotEmpty && phonesOfRow(row).isNotEmpty) {
-        rowsWithPhone++;
-      }
-      // Already saved (maybe more than once): update EVERY copy
-      if (name.isNotEmpty) {
-        final copies =
-        copiesOf['$form|${section.trim().toUpperCase()}|${nameKey(name)}'];
-        if (copies != null && copies.isNotEmpty) {
-          var any = false;
-          for (final id in copies) {
-            if (handled.add(id)) {
-              any = true;
-              syncExisting(id, name, phonesOfRow(row), row,
-                  SectionInfo.code(form, section));
-            }
-          }
-          if (!any) skipped++;
-          continue;
-        }
-      }
       // The file says 1A but the class was divided into sections (1A-A,
       // 1A-B...): the student is already there. Do not add a second copy;
       // only fill in the missing phone number.
@@ -24000,10 +24194,6 @@ class SchoolService {
         noPhone: noPhone,
         unreadable: unreadable,
         samples: unreadableSamples,
-        rowsWithPhone: rowsWithPhone,
-        phoneColumn: phoneCols.isEmpty
-            ? 'none found (no column titled Phone / Mobile / Tel)'
-            : [for (final j in phoneCols) 'column ${j + 1}'].join(', '),
       ));
       if (!ok) return null; // cancelled: nothing was saved
     } else if (writes.isEmpty && unchanged == 0 && unreadable > 0) {
@@ -25895,7 +26085,7 @@ final byClass = <String, List<({String cls, String name, List<String> sections})
 for (final d in list) {
 (byClass[d.cls] ??= []).add(d);
 }
-await showDialog<void>(
+final fix = await showDialog<bool>(
 context: context,
 builder: (ctx) => AlertDialog(
 title: Text('Duplicate students in $exam'),
@@ -25907,8 +26097,10 @@ Padding(
 padding: const EdgeInsets.only(bottom: 8),
 child: Text(
 '${list.length} students are in more than one section of the '
-'same class in "$exam". The other exams are not included. '
-'Nothing was changed.',
+'same class in "$exam". "Fix duplicates" keeps ONE copy of each '
+'student (the one with a login / student number / phone) and '
+'removes the other copies; the removed copies are saved in a '
+'backup (deletedStudents). Nothing is changed until you tap it.',
 style: const TextStyle(fontSize: 12.5, color: Colors.black54)),
 ),
 for (final e in byClass.entries) ...[
@@ -25932,10 +26124,29 @@ subtitle: Text('In: ${d.sections.join('  ·  ')}'),
 ),
 actions: [
 TextButton(
-onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+onPressed: () => Navigator.pop(ctx, false), child: const Text('Close')),
+FilledButton.icon(
+onPressed: () => Navigator.pop(ctx, true),
+icon: const Icon(Icons.auto_fix_high, size: 18),
+label: const Text('Fix duplicates')),
 ],
 ),
 );
+if (fix != true || !mounted) return;
+setState(() => _busy = true);
+try {
+final n = await ExamLayoutService.fixSectionDuplicates();
+messenger.showSnackBar(SnackBar(
+content: Text(n == 0
+? 'No duplicate students were found in "$exam".'
+    : 'Fixed: $n duplicate students removed from "$exam".')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not fix the duplicates: '
+'${'$e'.replaceFirst('Exception: ', '')}')));
+} finally {
+if (mounted) setState(() => _busy = false);
+}
 }
 
 Future<void> _download() async {
@@ -26192,7 +26403,7 @@ onTap: _printAll,
 ),
 _BarAction(
 label: 'Duplicates',
-tooltip: 'Show students that are in two sections of a class (this exam)',
+tooltip: 'Show / fix students that are in two sections of a class (this exam)',
 icon: Icons.content_copy,
 color: const Color(0xFFEF6C00),
 onTap: _showDuplicates,
