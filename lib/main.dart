@@ -23488,17 +23488,32 @@ class SchoolService {
       final m = d.data();
       final nm = '${m['name'] ?? ''}'.toLowerCase();
       existing.add('${m['sectionId']}|$nm');
-      existingDocs['${m['sectionId']}|$nm'] =
-      (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty);
+      // the same name saved twice: keep the copy WITHOUT a phone so the
+      // number from the file goes to the one that is shown as "No phone"
+      final prevDoc = existingDocs['${m['sectionId']}|$nm'];
+      if (prevDoc == null || prevDoc.hasPhone) {
+        existingDocs['${m['sectionId']}|$nm'] = (
+        id: d.id,
+        hasPhone: '${m['phone'] ?? ''}'.isNotEmpty ||
+            _phoneList(m['phones'], null).isNotEmpty
+        );
+      }
       final meta = secMeta['${m['sectionId']}'];
       if (meta != null && meta.name.contains('-')) {
         classPeople.putIfAbsent(
             '${meta.form}|${meta.name.split('-').first.toUpperCase()}|'
                 '${_personKey('${m['name'] ?? ''}')}',
                 () => secLabel['${m['sectionId']}'] ?? '');
-        classStudents.putIfAbsent(
-            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm',
-                () => (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty));
+        final ckey =
+            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm';
+        final prevC = classStudents[ckey];
+        if (prevC == null || prevC.hasPhone) {
+          classStudents[ckey] = (
+          id: d.id,
+          hasPhone: '${m['phone'] ?? ''}'.isNotEmpty ||
+              _phoneList(m['phones'], null).isNotEmpty
+          );
+        }
       }
       nameClasses
           .putIfAbsent(nm, () => <String>{})
