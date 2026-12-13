@@ -27183,15 +27183,25 @@ _toast('Failed: ${_err(e)}');
 }
 
 // ---------------- Upload / download ----------------
-Future<void> _upload() async {
+Future<void> _upload({bool phones = false}) async {
 final go = await showDialog<bool>(
 context: context,
 builder: (ctx) => AlertDialog(
-title: const Text('Upload student list'),
-content: const SizedBox(
+title: Text(phones ? 'Upload phone numbers' : 'Upload student list'),
+content: SizedBox(
 width: 400,
 child: Text(
-'Choose an Excel (.xlsx) or CSV file. '
+phones
+? 'Choose the Excel file you downloaded with "Excel to fill in" after '
+'writing the phone numbers in the Phone column (and the EMIS ID '
+'if you have it).\n\n'
+'Keep the Class and Student name columns as they are: every row '
+'is matched to the student that is already saved and gets the '
+'phone number / EMIS ID from the file. Before anything is '
+'saved you will see exactly '
+'what will change, and you can cancel.\n\n'
+'Students that get a phone number also get their login.'
+    : 'Choose an Excel (.xlsx) or CSV file. '
 'Use these columns: the class, the student name and the phone number:\n\n'
 'Class  |  Student name  |  Phone  |  Gender  |  Primary school  |  EMIS ID  |  Certificate/Transfer\n'
 '1A  |  Ali Hassan  |  0634123456  |  Male  |  Hodan Primary  |  102345  |  Certificate\n'
@@ -27290,7 +27300,8 @@ static const _studentHead = [
 ];
 
 Future<void> _exportList(
-List<StudentInfo> shown, Map<String, SectionInfo> secById) {
+List<StudentInfo> shown, Map<String, SectionInfo> secById,
+{String? fileName}) {
 final bytes = buildSimpleXlsx(
 sheetName: 'Students',
 head: _studentHead,
@@ -27307,7 +27318,7 @@ s.certificate,
 ]
 ],
 );
-return _saveXlsx('Students-${DateTime.now().year}.xlsx', bytes);
+return _saveXlsx(fileName ?? 'Students-${DateTime.now().year}.xlsx', bytes);
 }
 
 Future<void> _template() => _saveXlsx(
@@ -28200,12 +28211,30 @@ Padding(
 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
 child: Align(
 alignment: Alignment.centerLeft,
-child: _noPhoneReport(shown, secById, filterTitle,
+child: Wrap(spacing: 8, runSpacing: 6, children: [
+_noPhoneReport(shown, secById, filterTitle,
 kind: _fNoPhone && !_fNoEmis
 ? 'phone'
     : _fNoEmis && !_fNoPhone
 ? 'emis'
     : 'both'),
+if (_fNoPhone || _fNoEmis) ...[
+// download these students in the upload format, fill the
+// phone numbers in, upload the file again
+FilledButton.tonalIcon(
+onPressed: () => _exportList(shown, secById,
+fileName:
+'Students-without-${_fNoPhone ? 'phone' : 'EMIS'}-to-fill-in.xlsx'),
+icon: const Icon(Icons.table_chart),
+label: const Text('Excel to fill in'),
+),
+FilledButton.tonalIcon(
+onPressed: _busy ? null : () => _upload(phones: true),
+icon: const Icon(Icons.upload_file),
+label: Text(_fNoPhone ? 'Upload phones' : 'Upload EMIS IDs'),
+),
+],
+]),
 ),
 ),
 Expanded(
