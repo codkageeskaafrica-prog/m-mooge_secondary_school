@@ -10792,6 +10792,172 @@ class ExamLayoutService {
     return out;
   }
 
+  /// READ ONLY. Sections that exist twice in the sections on screen (the same
+  /// form and name, for example two "1A - Section A", each with some of the
+  /// students). Nothing is changed.
+  static Future<List<({String cls, String label, List<int> counts})>>
+  twinSections() async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.yearCol('students').get());
+    final counts = <String, int>{};
+    for (final x in stu.docs) {
+      final id = '${x.data()['sectionId'] ?? ''}';
+      counts[id] = (counts[id] ?? 0) + 1;
+    }
+    final groups = <String, List<SectionInfo>>{};
+    for (final d in secs.docs) {
+      final s = SectionInfo.fromDoc(d);
+      (groups['${s.form}|${s.name.trim().toUpperCase()}'] ??= []).add(s);
+    }
+    final out = <({String cls, String label, List<int> counts})>[];
+    for (final g in groups.values) {
+      if (g.length < 2) continue;
+      final s = g.first;
+      out.add((
+      cls: SectionInfo.code(s.form, s.isSub ? s.classKey : s.name),
+      label: s.isSub ? s.fullName : s.label,
+      counts: [for (final x in g) counts[x.id] ?? 0]
+        ..sort((a, b) => b.compareTo(a)),
+      ));
+    }
+    out.sort((a, b) {
+      final c = a.cls.compareTo(b.cls);
+      return c != 0 ? c : a.label.compareTo(b.label);
+    });
+    return out;
+  }
+
+  /// FIXES the sections that exist twice (same form and name). The twin with
+  /// the most students is kept (the oldest id when equal). The students of the
+  /// other twins are moved into it, and a student who is then listed twice in
+  /// that section keeps ONE copy (login, then student number, then phone).
+  /// Removed copies and the removed section records are saved first in
+  /// "deletedStudents" / "deletedSections". Attendance records are not touched.
+  /// The layout of the exam is saved again afterwards.
+  static Future<({int sections, int moved, int removed})>
+  mergeTwinSections() async {
+    final exam = appSettings.value.currentExam;
+    final secs = await _step('reading collection "sections"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.yearCol('students').get());
+    final counts = <String, int>{};
+    for (final x in stu.docs) {
+      final id = '${x.data()['sectionId'] ?? ''}';
+      counts[id] = (counts[id] ?? 0) + 1;
+    }
+    final docById = {for (final d in secs.docs) d.id: d};
+    final groups = <String, List<SectionInfo>>{};
+    for (final d in secs.docs) {
+      final s = SectionInfo.fromDoc(d);
+      (groups['${s.form}|${s.name.trim().toUpperCase()}'] ??= []).add(s);
+    }
+    final keepOf = <String, String>{}; // removed twin id -> kept section id
+    for (final g in groups.values) {
+      if (g.length < 2) continue;
+      final sorted = [...g]..sort((a, b) {
+        final c = (counts[b.id] ?? 0).compareTo(counts[a.id] ?? 0);
+        return c != 0 ? c : a.id.compareTo(b.id);
+      });
+      for (final x in sorted.skip(1)) {
+        keepOf[x.id] = sorted.first.id;
+      }
+    }
+    if (keepOf.isEmpty) return (sections: 0, moved: 0, removed: 0);
+    final keptIds = keepOf.values.toSet();
+
+    final moves = <(DocumentReference<Map<String, dynamic>>, String)>[];
+    final inKept =
+    <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+    for (final x in stu.docs) {
+      final cur = '${x.data()['sectionId'] ?? ''}';
+      final to = keepOf[cur] ?? cur;
+      if (to != cur) moves.add((x.reference, to));
+      if (keptIds.contains(to)) (inKept[to] ??= []).add(x);
+    }
+
+    // 1) a copy of every section record that will be removed
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final bk = _db.batch();
+    for (final id in keepOf.keys) {
+      bk.set(_db.yearCol('deletedSections').doc(id), {
+        ...docById[id]!.data(),
+        'deletedAt': FieldValue.serverTimestamp(),
+        'deletedBy': uid,
+        'deletedReason': 'duplicate-section',
+        'deletedExam': exam,
+      });
+    }
+    await _step('saving a copy of the duplicate sections', () => bk.commit());
+
+    // 2) the students of the twins move into the kept section
+    for (var i = 0; i < moves.length; i += 400) {
+      final b = _db.batch();
+      for (final m in moves.skip(i).take(400)) {
+        b.update(m.$1, {'sectionId': m.$2});
+      }
+      await _step('moving the students', () => b.commit());
+    }
+
+    // 3) the same person twice in one kept section: one copy stays
+    int score(QueryDocumentSnapshot<Map<String, dynamic>> x) {
+      final m = x.data();
+      var v = 0;
+      if ('${m['accountUid'] ?? ''}'.isNotEmpty) v += 4;
+      if ('${m['studentNo'] ?? ''}'.isNotEmpty && m['studentNoAuto'] != true) {
+        v += 2;
+      }
+      if ('${m['phone'] ?? ''}'.isNotEmpty) v += 1;
+      return v;
+    }
+
+    final extra = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+    for (final list in inKept.values) {
+      final byPerson =
+      <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+      for (final x in list) {
+        final k = _personKey('${x.data()['name'] ?? ''}');
+        if (k.isEmpty) continue;
+        (byPerson[k] ??= []).add(x);
+      }
+      for (final g in byPerson.values) {
+        if (g.length < 2) continue;
+        g.sort((a, b) {
+          final c = score(b).compareTo(score(a));
+          return c != 0 ? c : a.id.compareTo(b.id);
+        });
+        extra.addAll(g.skip(1));
+      }
+    }
+    for (var i = 0; i < extra.length; i += 200) {
+      final b = _db.batch();
+      for (final x in extra.skip(i).take(200)) {
+        b.set(_db.yearCol('deletedStudents').doc(x.id), {
+          ...x.data(),
+          'deletedReason': 'duplicate-section',
+          'deletedExam': exam,
+          'deletedAt': FieldValue.serverTimestamp(),
+        });
+        b.delete(x.reference);
+      }
+      await _step('removing duplicate students', () => b.commit());
+    }
+
+    // 4) the twin section records are now empty: remove them
+    final rb = _db.batch();
+    for (final id in keepOf.keys) {
+      rb.delete(_db.yearCol('sections').doc(id));
+    }
+    await _step('removing the duplicate sections', () => rb.commit());
+
+    try {
+      await save(exam);
+    } catch (_) {}
+    return (sections: keepOf.length, moved: moves.length, removed: extra.length);
+  }
+
   /// FIXES the students that are in two (or more) DIFFERENT sections of one
   /// class (1A-A and 1A-B) in the sections on screen, i.e. the active exam.
   /// One copy of every person is kept: the one with a login, then a real
@@ -10801,9 +10967,9 @@ class ExamLayoutService {
   /// again afterwards. Returns how many extra copies were removed.
   static Future<int> fixSectionDuplicates() async {
     final exam = appSettings.value.currentExam;
-    final secs = await _step('reading collection \"sections\"',
+    final secs = await _step('reading collection "sections"',
             () => _db.yearCol('sections').get());
-    final stu = await _step('reading collection \"students\"',
+    final stu = await _step('reading collection "students"',
             () => _db.yearCol('students').get());
     final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
 
@@ -26058,15 +26224,18 @@ State<_SectionsTools> createState() => _SectionsToolsState();
 class _SectionsToolsState extends State<_SectionsTools> {
 bool _busy = false;
 
-/// Shows the students that are in two different sections of one class (for
-/// example 1A-A and 1A-B) in the exam on screen. Only shows: nothing is
-/// changed, and the other exams are not looked at.
+/// Shows the duplicates of the exam on screen: sections that exist twice
+/// (two "1A - Section A") and students that are in two different sections of
+/// one class (1A-A and 1A-B). Nothing changes until "Fix duplicates" is
+/// tapped; the other exams are not looked at.
 Future<void> _showDuplicates() async {
 final messenger = ScaffoldMessenger.of(context);
 final exam = appSettings.value.currentExam;
 setState(() => _busy = true);
 final List<({String cls, String name, List<String> sections})> list;
+final List<({String cls, String label, List<int> counts})> twins;
 try {
+twins = await ExamLayoutService.twinSections();
 list = await ExamLayoutService.sectionDuplicates();
 } catch (e) {
 if (mounted) setState(() => _busy = false);
@@ -26076,9 +26245,9 @@ return;
 }
 if (mounted) setState(() => _busy = false);
 if (!mounted) return;
-if (list.isEmpty) {
+if (list.isEmpty && twins.isEmpty) {
 messenger.showSnackBar(SnackBar(
-content: Text('No student of "$exam" is in two sections of a class.')));
+content: Text('No duplicate sections or students in "$exam".')));
 return;
 }
 final byClass = <String, List<({String cls, String name, List<String> sections})>>{};
@@ -26088,7 +26257,7 @@ for (final d in list) {
 final fix = await showDialog<bool>(
 context: context,
 builder: (ctx) => AlertDialog(
-title: Text('Duplicate students in $exam'),
+title: Text('Duplicates in $exam'),
 content: SizedBox(
 width: 440,
 height: 420,
@@ -26096,19 +26265,45 @@ child: ListView(children: [
 Padding(
 padding: const EdgeInsets.only(bottom: 8),
 child: Text(
-'${list.length} students are in more than one section of the '
-'same class in "$exam". "Fix duplicates" keeps ONE copy of each '
-'student (the one with a login / student number / phone) and '
-'removes the other copies; the removed copies are saved in a '
-'backup (deletedStudents). Nothing is changed until you tap it.',
+'"Fix duplicates" merges each duplicate section into one (its '
+'students are moved, none are lost) and keeps ONE copy of a '
+'student who is listed twice (the one with a login / student '
+'number / phone). Removed copies are saved in a backup '
+'(deletedStudents, deletedSections). Nothing is changed until '
+'you tap it.',
 style: const TextStyle(fontSize: 12.5, color: Colors.black54)),
+),
+if (twins.isNotEmpty) ...[
+Padding(
+padding: const EdgeInsets.only(top: 8, bottom: 2),
+child: Text('Sections that exist twice · ${twins.length}',
+style: const TextStyle(
+fontWeight: FontWeight.w800, fontSize: 13.5)),
+),
+for (final d in twins)
+ListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+leading: const Icon(Icons.call_merge,
+size: 18, color: Color(0xFFEF6C00)),
+title: Text(d.label),
+subtitle: Text('${d.counts.join(' + ')} students'),
+),
+],
+if (list.isNotEmpty)
+Padding(
+padding: const EdgeInsets.only(top: 12, bottom: 2),
+child: Text(
+'Students in two sections of a class · ${list.length}',
+style: const TextStyle(
+fontWeight: FontWeight.w800, fontSize: 13.5)),
 ),
 for (final e in byClass.entries) ...[
 Padding(
-padding: const EdgeInsets.only(top: 8, bottom: 2),
+padding: const EdgeInsets.only(top: 6, bottom: 2),
 child: Text('Class ${e.key} · ${e.value.length}',
 style: const TextStyle(
-fontWeight: FontWeight.w800, fontSize: 13.5)),
+fontWeight: FontWeight.w700, fontSize: 12.5)),
 ),
 for (final d in e.value)
 ListTile(
@@ -26135,11 +26330,19 @@ label: const Text('Fix duplicates')),
 if (fix != true || !mounted) return;
 setState(() => _busy = true);
 try {
+// 1) twin sections become one, 2) a student left in two sections is cut to one
+final m = await ExamLayoutService.mergeTwinSections();
 final n = await ExamLayoutService.fixSectionDuplicates();
+final parts = <String>[
+if (m.sections > 0) '${m.sections} duplicate sections merged',
+if (m.moved > 0) '${m.moved} students moved',
+if (m.removed + n > 0) '${m.removed + n} duplicate students removed',
+];
 messenger.showSnackBar(SnackBar(
-content: Text(n == 0
-? 'No duplicate students were found in "$exam".'
-    : 'Fixed: $n duplicate students removed from "$exam".')));
+duration: const Duration(seconds: 8),
+content: Text(parts.isEmpty
+? 'Nothing needed fixing in "$exam".'
+    : 'Fixed in "$exam": ${parts.join(', ')}.')));
 } catch (e) {
 messenger.showSnackBar(SnackBar(
 content: Text('Could not fix the duplicates: '
@@ -26403,7 +26606,7 @@ onTap: _printAll,
 ),
 _BarAction(
 label: 'Duplicates',
-tooltip: 'Show / fix students that are in two sections of a class (this exam)',
+tooltip: 'Show / fix duplicate sections and students (this exam)',
 icon: Icons.content_copy,
 color: const Color(0xFFEF6C00),
 onTap: _showDuplicates,
