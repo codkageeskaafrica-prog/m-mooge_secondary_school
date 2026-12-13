@@ -21724,6 +21724,8 @@ class ImportPreview {
   // rows that could not be read as a student (class not recognised ...)
   final int unreadable;
   final List<String> samples;
+  final int rowsWithPhone;
+  final String phoneColumn;
   const ImportPreview({
     required this.newStudents,
     required this.changed,
@@ -21733,6 +21735,8 @@ class ImportPreview {
     required this.noPhone,
     this.unreadable = 0,
     this.samples = const [],
+    this.rowsWithPhone = 0,
+    this.phoneColumn = '',
   });
   bool get isEmpty =>
       newStudents.isEmpty && changed.isEmpty && newSections.isEmpty;
@@ -21768,7 +21772,10 @@ Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
         title: const Text('Nothing to update'),
         content: Text('Every student in the file is already saved with the '
             'same information${p.unchanged > 0 ? ' (${p.unchanged} students)' : ''}. '
-            'Nothing was changed.'),
+            'Nothing was changed.\n\n'
+            'Phone numbers read from the file: ${p.rowsWithPhone} rows '
+            '(phone column: ${p.phoneColumn.isEmpty ? '-' : p.phoneColumn}).'
+            '${p.rowsWithPhone == 0 ? '\nNo phone number was found in the file. Check that the numbers are in the Phone column of the FIRST sheet, and that the file was saved.' : '\nThese numbers are already saved for the same students.'}'),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
@@ -22085,8 +22092,20 @@ const kStudentEmailDomain = 'students.school.app';
 /// Digits only (spaces, +, -, brackets removed). Null when it is not a phone
 /// number (fewer than 6 or more than 15 digits, or it contains letters).
 String? phoneDigits(String raw) {
-  final t = raw.trim();
-  if (t.isEmpty || RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(t)) return null;
+  var t = raw.trim();
+  if (t.isEmpty) return null;
+  // Excel can show a long number as 2.52634123456E+11
+  final sci = RegExp(r'^(\d+(?:\.\d+)?)[eE]\+?(\d+)$').firstMatch(t);
+  if (sci != null) {
+    final v = double.tryParse(t);
+    if (v != null) t = v.toStringAsFixed(0);
+  } else if (RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(t)) {
+    // "Tel: 0634123456" or "0634123456 (father)": keep the digits only when
+    // there is ONE clear run of digits (spaces / dashes inside are fine)
+    final runs = RegExp(r'\+?\d[\d\s\-().]{4,}\d').allMatches(t).toList();
+    if (runs.length != 1) return null;
+    t = runs.first[0]!;
+  }
   final d = t.replaceFirst(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'\D'), '');
   return d.length >= 6 && d.length <= 15 ? d : null;
 }
@@ -23707,6 +23726,7 @@ class SchoolService {
     final pvChanged = <({String name, String cls, List<String> changes})>[];
     final pvSections = <String>[];
     var detailsUpdated = 0;
+    var rowsWithPhone = 0; // rows of the file where a phone number was read
     var unreadable = 0;
     final unreadableSamples = <String>[];
 
@@ -23798,6 +23818,9 @@ class SchoolService {
       final section = parsed.section;
       final name = parsed.name;
       final key = '$form|$section';
+      if (parsed.name.isNotEmpty && phonesOfRow(row).isNotEmpty) {
+        rowsWithPhone++;
+      }
       // The file says 1A but the class was divided into sections (1A-A,
       // 1A-B...): the student is already there. Do not add a second copy;
       // only fill in the missing phone number.
@@ -23928,6 +23951,10 @@ class SchoolService {
         noPhone: noPhone,
         unreadable: unreadable,
         samples: unreadableSamples,
+        rowsWithPhone: rowsWithPhone,
+        phoneColumn: phoneCols.isEmpty
+            ? 'none found (no column titled Phone / Mobile / Tel)'
+            : [for (final j in phoneCols) 'column ${j + 1}'].join(', '),
       ));
       if (!ok) return null; // cancelled: nothing was saved
     } else if (writes.isEmpty && unchanged == 0 && unreadable > 0) {
