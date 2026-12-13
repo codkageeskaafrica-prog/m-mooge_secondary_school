@@ -27346,10 +27346,10 @@ return _page(secSnap.data!, stuSnap.data!);
 );
 }
 
-/// "Without phone" counts only the students of the Students tab (the whole
-/// class), not the copies that live in the sections (1A-A, 1A-B ...).
+/// A student without any phone number (every student of the list counts,
+/// also the ones that exist only in a section).
 bool _lacksPhone(StudentInfo s, Map<String, SectionInfo> secById) =>
-secById[s.sectionId]?.isSub != true && s.phoneText.isEmpty;
+s.phoneText.isEmpty;
 
 /// Download (Excel / Word / PDF) or print the students without a phone
 /// number: one page / sheet for each class, with an empty column to write
