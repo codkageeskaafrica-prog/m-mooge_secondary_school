@@ -27346,6 +27346,11 @@ return _page(secSnap.data!, stuSnap.data!);
 );
 }
 
+/// "Without phone" counts only the students of the Students tab (the whole
+/// class), not the copies that live in the sections (1A-A, 1A-B ...).
+bool _lacksPhone(StudentInfo s, Map<String, SectionInfo> secById) =>
+secById[s.sectionId]?.isSub != true && s.phoneText.isEmpty;
+
 /// Download (Excel / Word / PDF) or print the students without a phone
 /// number: one page / sheet for each class, with an empty column to write
 /// the number in. [scope] says what was listed ("All classes", "Class 2C").
@@ -27353,7 +27358,7 @@ Widget _noPhoneReport(List<StudentInfo> students,
 Map<String, SectionInfo> secById, String scope) {
 final list = [
 for (final s in students)
-if ((s.phoneText.isEmpty || s.emisId.trim().isEmpty) &&
+if ((_lacksPhone(s, secById) || s.emisId.trim().isEmpty) &&
 secById.containsKey(s.sectionId))
 s
 ]..sort((a, b) {
@@ -27400,7 +27405,7 @@ left: const {1},
 text: const {1, 2, 3, 4},
 notes: [
 '${e.value.length} student${e.value.length == 1 ? '' : 's'}: '
-'${e.value.where((x) => x.phoneText.isEmpty).length} without '
+'${e.value.where((x) => _lacksPhone(x, secById)).length} without '
 'a phone number, '
 '${e.value.where((x) => x.emisId.trim().isEmpty).length} '
 'without an EMIS ID'
@@ -27465,7 +27470,7 @@ total++;
 if (isM(st)) male++;
 if (isF(st)) female++;
 if (st.accountUid.isNotEmpty) linked++;
-if (st.phoneText.isEmpty) noPhone++;
+if (_lacksPhone(st, secById)) noPhone++;
 if (st.emisId.trim().isEmpty) noEmis++;
 final c = st.certificate.trim().toLowerCase();
 if (c.startsWith('cert')) cert++;
@@ -27859,7 +27864,7 @@ formCount[sec.form] = (formCount[sec.form] ?? 0) + 1;
 final k = SectionInfo.code(sec.form, sec.classKey);
 classCount[k] = (classCount[k] ?? 0) + 1;
 }
-final noPhone = visible.where((x) => x.phoneText.isEmpty).length;
+final noPhone = visible.where((x) => _lacksPhone(x, secById)).length;
 final noEmis = visible.where((x) => x.emisId.trim().isEmpty).length;
 final forms = [
 for (final f in ExamService.forms)
@@ -28109,10 +28114,10 @@ child: Text(
 shown.length == visible.length
 ? '${visible.length} student'
 '${visible.length == 1 ? '' : 's'}'
-'${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}'
+'${shown.where((x) => _lacksPhone(x, secById)).isEmpty ? '' : '  ·  ${shown.where((x) => _lacksPhone(x, secById)).length} without phone'}'
 '${shown.where((x) => x.emisId.trim().isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.emisId.trim().isEmpty).length} without EMIS ID'}'
     : '${shown.length} of ${visible.length} students'
-'${shown.where((x) => x.phoneText.isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.phoneText.isEmpty).length} without phone'}'
+'${shown.where((x) => _lacksPhone(x, secById)).isEmpty ? '' : '  ·  ${shown.where((x) => _lacksPhone(x, secById)).length} without phone'}'
 '${shown.where((x) => x.emisId.trim().isEmpty).isEmpty ? '' : '  ·  ${shown.where((x) => x.emisId.trim().isEmpty).length} without EMIS ID'}',
 style:
 const TextStyle(fontSize: 12, color: Colors.black54)),
@@ -28120,7 +28125,7 @@ const TextStyle(fontSize: 12, color: Colors.black54)),
 ),
 if (listMode &&
 shown.any((x) =>
-x.phoneText.isEmpty || x.emisId.trim().isEmpty))
+_lacksPhone(x, secById) || x.emisId.trim().isEmpty))
 Padding(
 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
 child: Align(
