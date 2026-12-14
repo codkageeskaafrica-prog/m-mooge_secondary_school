@@ -47399,18 +47399,46 @@ padding: const EdgeInsets.all(32),
 child: Center(child: Text(text, textAlign: TextAlign.center)),
 );
 
-Widget _body(List<SectionInfo> sections, List<StudentInfo> students,
+Widget _body(List<SectionInfo> rawSections, List<StudentInfo> students,
 Map<String, ResultMarks> results,
 {Widget? summary}) {
 final count = <String, int>{};
 for (final s in students) {
 count[s.sectionId] = (count[s.sectionId] ?? 0) + 1;
 }
-final secById = {for (final s in sections) s.id: s};
+// Two records with the same form + name (two "1A-A") are ONE section: it is
+// listed once, and the students of every twin count for it.
+final twinGroups = <String, List<SectionInfo>>{};
+for (final s in rawSections) {
+(twinGroups['${s.form}|${s.name.trim().toUpperCase()}'] ??= []).add(s);
+}
+final extraIds = <String, Set<String>>{}; // shown section id -> its twins
+final dropped = <String>{};
+for (final g in twinGroups.values) {
+if (g.length < 2) continue;
+final sorted = [...g]
+..sort((a, b) {
+final c = (count[b.id] ?? 0).compareTo(count[a.id] ?? 0);
+return c != 0 ? c : a.id.compareTo(b.id);
+});
+for (final x in sorted.skip(1)) {
+dropped.add(x.id);
+(extraIds[sorted.first.id] ??= {}).add(x.id);
+}
+}
+final sections = [
+for (final s in rawSections)
+if (!dropped.contains(s.id)) s
+];
+Set<String> withTwins(Iterable<String> l) => {
+for (final id in l) ...[id, ...?extraIds[id]]
+};
+final secById = {for (final s in rawSections) s.id: s};
 int countOf(Iterable<SectionInfo> l) {
+final lIds = withTwins([for (final x in l) x.id]);
 final inScope = {
 for (final st in students)
-if (l.any((x) => x.id == st.sectionId)) st.id
+if (lIds.contains(st.sectionId)) st.id
 };
 return inScope.length -
 students
@@ -47421,7 +47449,7 @@ _isDupCopy(st, _twins, secById, inScope))
 }
 // entered = the student has marks for the chosen exam
 Widget status(Iterable<SectionInfo> l, String title) {
-final secIds = {for (final x in l) x.id};
+final secIds = withTwins([for (final x in l) x.id]);
 final inScope = {
 for (final st in students)
 if (secIds.contains(st.sectionId)) st.id
@@ -47444,13 +47472,14 @@ absent: _absent == null ? null : absentN,
 onTap: (f) => _go(ResultStudentsScreen(
 title: title, sectionIds: secIds, initialFilter: f)));
 }
-Set<String> ids(Iterable<SectionInfo> l) => {for (final s in l) s.id};
+Set<String> ids(Iterable<SectionInfo> l) =>
+withTwins([for (final s in l) s.id]);
 const purple = Color(0xFF9B59B6);
 const orange = Color(0xFFE67E22);
 
 // ---- level 1: forms (+ search over every student) ----
 if (widget.form == null) {
-final secOf = {for (final s in sections) s.id: s};
+final secOf = {for (final s in rawSections) s.id: s};
 final searching = _query.trim().isNotEmpty;
 final found = searching
 ? [
@@ -47586,8 +47615,11 @@ _tile(
 Icons.grid_view,
 purple,
 'Section ${s.label}',
-_n(count[s.id] ?? 0, 'student'),
-() => _go(ResultStudentsScreen(title: s.label, sectionIds: {s.id})),
+_n(
+withTwins([s.id]).fold<int>(0, (a, id) => a + (count[id] ?? 0)),
+'student'),
+() => _go(ResultStudentsScreen(
+title: s.label, sectionIds: withTwins([s.id]))),
 extra: status([s], s.label),
 ),
 ],
